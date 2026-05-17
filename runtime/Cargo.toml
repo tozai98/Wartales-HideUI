@@ -1,0 +1,18 @@
+[package]
+name = "wartales-hideui-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+publish.workspace = true
+description = "Core runtime logic for the Wartales in-game UI hide toggle"
+
+[lib]
+name = "wartales_hideui_runtime"
+crate-type = ["rlib"]
+
+[dependencies]
+iced-x86 = "1.21.0"
+wartales-hideui-config = { path = "../config" }
+windows-sys = { workspace = true }

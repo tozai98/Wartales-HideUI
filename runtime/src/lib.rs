@@ -1,0 +1,2233 @@
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::ffi::{c_char, c_void, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::iter;
+use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::ptr::{copy_nonoverlapping, null, null_mut};
+use std::slice;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use iced_x86::{Decoder, DecoderOptions};
+use wartales_hideui_config::load_or_create as load_config;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, HANDLE, HINSTANCE, HMODULE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleW, GetProcAddress,
+};
+use windows_sys::Win32::System::Memory::{
+    VirtualAlloc, VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_RESERVE,
+    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
+    PAGE_READWRITE, PAGE_WRITECOPY,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateThread, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenThread,
+    ResumeThread, SuspendThread, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, TranslateMessage, MSG, WM_HOTKEY,
+};
+
+const HOTKEY_ID: i32 = 0x5754;
+const MOD_NOREPEAT_FLAGS: u32 = 0x4000;
+const HOTKEY_DEBOUNCE_MS: isize = 250;
+const TYPE_KIND_OBJ: i32 = 11;
+const TYPE_KIND_STRUCT: i32 = 21;
+const PATCH_JUMP_SIZE: usize = 12;
+const SYMBOL_BUFFER_LEN: usize = 512;
+const GAME_UPDATE_SYMBOL: &str = "Game.update(";
+const HL_CODE_VERSION_OFFSET: usize = 0x00;
+const HL_CODE_NFUNCTIONS_OFFSET: usize = 0x20;
+const MAIN_CONTEXT_CODE_OFFSET: usize = 0x08;
+const MAIN_CONTEXT_MODULE_OFFSET: usize = 0x10;
+const HL_MODULE_FUNCTIONS_PTRS_OFFSET: usize = 0x20;
+const HL_MODULE_FUNCTIONS_INDEXES_OFFSET: usize = 0x28;
+
+static DLL_INSTANCE: AtomicIsize = AtomicIsize::new(0);
+static LOGGER: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+static HASHLINK: OnceLock<HashLinkApi> = OnceLock::new();
+static HASHES: OnceLock<Hashes> = OnceLock::new();
+static ORIGINAL_GAME_UPDATE: AtomicIsize = AtomicIsize::new(0);
+static GAME_UPDATE_TARGET: AtomicIsize = AtomicIsize::new(0);
+static OBJECT_SET_VISIBLE: AtomicIsize = AtomicIsize::new(0);
+static SCENE_OBJECT_SET_VISIBLE: AtomicIsize = AtomicIsize::new(0);
+static LAYER_ELEMENT_SET_VISIBLE: AtomicIsize = AtomicIsize::new(0);
+static ORIGINAL_LAYER_ELEMENT_SET_VISIBLE: AtomicIsize = AtomicIsize::new(0);
+static ELEMENT_ON_OVER: AtomicIsize = AtomicIsize::new(0);
+static ORIGINAL_ELEMENT_ON_OVER: AtomicIsize = AtomicIsize::new(0);
+static DETOUR_INSTALLED: AtomicBool = AtomicBool::new(false);
+static PENDING_TOGGLE: AtomicBool = AtomicBool::new(false);
+static UI_HIDDEN: AtomicBool = AtomicBool::new(false);
+static REQUESTED_HIDDEN: AtomicBool = AtomicBool::new(false);
+static DETOUR_SEEN: AtomicBool = AtomicBool::new(false);
+static WORKER_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+static LAST_HOTKEY_MS: AtomicIsize = AtomicIsize::new(0);
+static PREFS_SNAPSHOT_VALID: AtomicBool = AtomicBool::new(false);
+static PREV_NO_UI: AtomicBool = AtomicBool::new(false);
+static PREV_NO_HUDS: AtomicBool = AtomicBool::new(false);
+static PREV_NO_UNIT_HUDS: AtomicBool = AtomicBool::new(false);
+static PREFS_OBJECT_PTR: AtomicIsize = AtomicIsize::new(0);
+static PREF_BOOL_TYPE_PTR: AtomicIsize = AtomicIsize::new(0);
+static HIDDEN_TARGET_CACHE: OnceLock<Mutex<Vec<CachedTarget>>> = OnceLock::new();
+static DIALOG_TARGET_CACHE: OnceLock<Mutex<Vec<CachedTarget>>> = OnceLock::new();
+
+thread_local! {
+    static DETOUR_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+#[repr(C)]
+struct HlType {
+    kind: i32,
+    _padding: i32,
+    data: *mut c_void,
+    vobj_proto: *mut *mut c_void,
+    mark_bits: *mut u32,
+}
+
+#[repr(C)]
+struct HlObjField {
+    name: *const u16,
+    t: *mut HlType,
+    hashed_name: i32,
+}
+
+#[repr(C)]
+struct HlTypeObj {
+    nfields: i32,
+    nproto: i32,
+    nbindings: i32,
+    name: *const u16,
+    super_type: *mut HlType,
+    fields: *mut HlObjField,
+    proto: *mut c_void,
+    bindings: *mut i32,
+    global_value: *mut *mut c_void,
+    m: *mut c_void,
+    rt: *mut c_void,
+}
+
+#[repr(C)]
+struct HlFunction {
+    findex: i32,
+    nregs: i32,
+    nops: i32,
+    r#ref: i32,
+    t: *mut HlType,
+    regs: *mut *mut HlType,
+    ops: *mut c_void,
+    debug: *mut i32,
+    obj: *mut HlTypeObj,
+    field_name: *const u16,
+}
+
+#[repr(C)]
+struct HlCode {
+    version: i32,
+    nints: i32,
+    nfloats: i32,
+    nstrings: i32,
+    nbytes: i32,
+    ntypes: i32,
+    nglobals: i32,
+    nnatives: i32,
+    nfunctions: i32,
+    nconstants: i32,
+    entrypoint: i32,
+    ndebugfiles: i32,
+    hasdebug: u8,
+    _pad: [u8; 7],
+    ints: *mut i32,
+    floats: *mut f64,
+    strings: *mut *mut c_char,
+    strings_lens: *mut i32,
+    bytes: *mut c_char,
+    bytes_pos: *mut i32,
+    debugfiles: *mut *mut c_char,
+    debugfiles_lens: *mut i32,
+    ustrings: *mut *mut u16,
+    types: *mut HlType,
+    globals: *mut *mut HlType,
+    natives: *mut c_void,
+    functions: *mut HlFunction,
+    constants: *mut c_void,
+    alloc: *mut c_void,
+    falloc: *mut c_void,
+}
+
+#[repr(C)]
+struct VDynamic {
+    t: *mut HlType,
+}
+
+#[repr(C)]
+struct HlSetup {
+    file_path: *mut u16,
+    sys_args: *mut *mut u16,
+    sys_nargs: i32,
+    _pad: i32,
+    throw_jump: *const c_void,
+    resolve_symbol: Option<unsafe extern "C" fn(*mut c_void, *mut u16, *mut i32) -> *mut u16>,
+}
+
+type HlHashUtf8 = unsafe extern "C" fn(*const c_char) -> i32;
+type HlDynGetI = unsafe extern "C" fn(*mut VDynamic, i32, *mut HlType) -> i32;
+type HlDynGetP = unsafe extern "C" fn(*mut VDynamic, i32, *mut HlType) -> *mut c_void;
+type HlDynSetI = unsafe extern "C" fn(*mut VDynamic, i32, *mut HlType, i32);
+type GameUpdateFn = unsafe extern "system" fn(*mut VDynamic, f64);
+type ObjectSetVisibleFn = unsafe extern "system" fn(*mut VDynamic, i32) -> i32;
+type ElementOnOverFn = unsafe extern "system" fn(*mut VDynamic, i32);
+
+#[derive(Clone, Copy)]
+struct PrefState {
+    no_ui: bool,
+    no_huds: bool,
+    no_unit_huds: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum VisualKind {
+    H2d,
+    H3d,
+}
+
+struct HashLinkApi {
+    hash_utf8: HlHashUtf8,
+    dyn_geti: HlDynGetI,
+    dyn_getp: HlDynGetP,
+    dyn_seti: HlDynSetI,
+    setup: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Hashes {
+    global_ui: i32,
+    mode: i32,
+    prefs: i32,
+    root: i32,
+    parent: i32,
+    current_window: i32,
+    windows: i32,
+    length: i32,
+    array: i32,
+    visible: i32,
+    no_ui: i32,
+    no_huds: i32,
+    no_unit_huds: i32,
+    camp_window: i32,
+    tavern_window: i32,
+    rest: i32,
+    lock: i32,
+    reserve_container: i32,
+    tavern_inventory: i32,
+    tavern_cant_produce: i32,
+    leave_button: i32,
+    content: i32,
+    exit: i32,
+    focus_entry: i32,
+    dragged_entry: i32,
+    hud_container: i32,
+    assignment_hud: i32,
+    tool_status: i32,
+    assignment_counter: i32,
+    assignment_job: i32,
+    assigned_portrait: i32,
+}
+
+#[derive(Clone, Copy)]
+struct MemoryRegion {
+    base: usize,
+    size: usize,
+    readable: bool,
+    writable: bool,
+}
+
+#[derive(Clone, Copy)]
+struct UiTarget {
+    label: &'static str,
+    object: *mut VDynamic,
+    kind: VisualKind,
+}
+
+#[derive(Clone, Copy)]
+struct CachedTarget {
+    label: &'static str,
+    object: usize,
+    kind: VisualKind,
+}
+
+struct TargetCollector<'a> {
+    api: &'a HashLinkApi,
+    hashes: Hashes,
+    seen: HashSet<usize>,
+    targets: Vec<UiTarget>,
+}
+
+#[derive(Clone, Copy)]
+struct HookSite {
+    start: usize,
+}
+
+#[derive(Clone, Copy)]
+struct RuntimeContext {
+    main_context: usize,
+    code: usize,
+    module: usize,
+}
+
+struct DetourDepthGuard;
+
+impl DetourDepthGuard {
+    fn enter() -> (Self, bool) {
+        let reentrant = DETOUR_DEPTH.with(|depth| {
+            let current = depth.get();
+            depth.set(current.saturating_add(1));
+            current > 0
+        });
+        (Self, reentrant)
+    }
+}
+
+impl Drop for DetourDepthGuard {
+    fn drop(&mut self) {
+        DETOUR_DEPTH.with(|depth| {
+            let current = depth.get();
+            depth.set(current.saturating_sub(1));
+        });
+    }
+}
+
+/// # Safety
+///
+/// The caller must provide the current module `HINSTANCE` for the binary that
+/// should own config and log resolution. This function is intended to be called
+/// from a DLL entrypoint or equivalent bootstrap path.
+pub unsafe fn start_runtime(instance: HINSTANCE) {
+    DLL_INSTANCE.store(instance as isize, Ordering::Relaxed);
+    if WORKER_THREAD_STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let thread = unsafe { CreateThread(null(), 0, Some(worker_thread), null_mut(), 0, null_mut()) };
+    if !thread.is_null() {
+        unsafe {
+            CloseHandle(thread);
+        }
+    }
+}
+
+unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
+    log_line("worker thread started");
+    let hotkey = match resolve_hotkey_config() {
+        Ok(hotkey) => hotkey,
+        Err(err) => {
+            log_line(&format!("failed to load hotkey config: {err}"));
+            return 0;
+        }
+    };
+
+    let hotkey_ok = RegisterHotKey(
+        null_mut(),
+        HOTKEY_ID,
+        MOD_NOREPEAT_FLAGS,
+        hotkey.virtual_key,
+    );
+    if hotkey_ok == 0 {
+        log_line(&format!("failed to register hotkey {}", hotkey.key_name));
+        return 0;
+    }
+    log_line(&format!("registered hotkey {}", hotkey.key_name));
+
+    match resolve_hashlink() {
+        Ok(api) => {
+            let _ = hashes(api);
+            log_line("primed field hashes");
+        }
+        Err(err) => log_line(&format!("failed to resolve libhl exports: {err}")),
+    }
+
+    let mut msg: MSG = zeroed();
+    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        if msg.message == WM_HOTKEY && msg.wParam == HOTKEY_ID as usize {
+            log_line("hotkey pressed");
+            let now_ms = now_millis();
+            let last_ms = LAST_HOTKEY_MS.load(Ordering::Relaxed);
+            if last_ms != 0 && now_ms.saturating_sub(last_ms) < HOTKEY_DEBOUNCE_MS {
+                log_line("hotkey ignored by debounce");
+                continue;
+            }
+            match resolve_hashlink() {
+                Ok(api) => match ensure_game_update_detour(api) {
+                    Ok(site) => {
+                        if !DETOUR_INSTALLED.swap(true, Ordering::Relaxed) {
+                            log_line(&format!(
+                                "installed Game.update detour at {:p}",
+                                site.start as *const u8
+                            ));
+                        }
+                        if let Err(err) = ensure_layer_element_visible_detour(api) {
+                            log_line(&format!(
+                                "failed to install LayerElement.set_visible detour: {err}"
+                            ));
+                        }
+                        if let Err(err) = ensure_element_on_over_detour(api) {
+                            log_line(&format!(
+                                "failed to install ent.p.Element.onOver detour: {err}"
+                            ));
+                        }
+                        if PENDING_TOGGLE.swap(true, Ordering::Relaxed) {
+                            log_line("hotkey ignored while toggle pending");
+                            continue;
+                        }
+                        LAST_HOTKEY_MS.store(now_ms, Ordering::Relaxed);
+                        let requested = !REQUESTED_HIDDEN.load(Ordering::Relaxed);
+                        REQUESTED_HIDDEN.store(requested, Ordering::Relaxed);
+                        log_line(&format!("requested hidden={requested}"));
+                    }
+                    Err(err) => log_line(&format!("failed to install Game.update detour: {err}")),
+                },
+                Err(err) => log_line(&format!("failed to resolve libhl exports: {err}")),
+            }
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    UnregisterHotKey(null_mut(), HOTKEY_ID);
+    log_line("worker thread stopped");
+    0
+}
+
+unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
+    if !DETOUR_SEEN.swap(true, Ordering::Relaxed) {
+        log_line("Game.update detour entered");
+    }
+    let original_addr = ORIGINAL_GAME_UPDATE.load(Ordering::Relaxed);
+    if original_addr == 0 {
+        return;
+    }
+    let original: GameUpdateFn = std::mem::transmute(original_addr);
+    let (_depth_guard, reentrant) = DetourDepthGuard::enter();
+    if reentrant {
+        original(game, dt);
+        return;
+    }
+
+    let toggle_requested = PENDING_TOGGLE.swap(false, Ordering::Relaxed);
+    let was_hidden = hidden_active();
+    let desired_hidden = REQUESTED_HIDDEN.load(Ordering::Relaxed);
+    if toggle_requested || was_hidden != desired_hidden {
+        log_line(&format!(
+            "frame state toggle_requested={toggle_requested} desired_hidden={desired_hidden} was_hidden={was_hidden}"
+        ));
+    }
+    if !desired_hidden && was_hidden {
+        log_line("entering restore branch");
+        match restore_pref_state(game) {
+            Ok(pref_state) => {
+                log_line(&format!(
+                    "set prefs noUi={} noHuds={} noUnitHuds={}",
+                    pref_state.no_ui, pref_state.no_huds, pref_state.no_unit_huds
+                ));
+            }
+            Err(err) => log_line(&format!("toggle skipped: {err}")),
+        }
+        original(game, dt);
+        match restore_tavern_hidden_state(game) {
+            Ok(changed) if changed > 0 => log_line(&format!("restored {changed} Tavern target(s)")),
+            Ok(_) => {}
+            Err(err) => log_line(&format!("tavern restore skipped: {err}")),
+        }
+        match apply_dialog_hidden_state(game, false, true) {
+            Ok(true) => log_line("restored dialog window"),
+            Ok(false) => {}
+            Err(err) => log_line(&format!("dialog restore skipped: {err}")),
+        }
+        clear_dialog_targets();
+        UI_HIDDEN.store(false, Ordering::Relaxed);
+        clear_hidden_targets();
+        log_line("toggle applied hidden=false prefs-only");
+        return;
+    }
+
+    original(game, dt);
+
+    let keep_hidden = hidden_active();
+    let desired_hidden = REQUESTED_HIDDEN.load(Ordering::Relaxed);
+    if !desired_hidden && !keep_hidden {
+        clear_hidden_targets();
+        return;
+    }
+
+    if desired_hidden && !keep_hidden {
+        match apply_pref_hidden_state(game, true) {
+            Ok(pref_state) => {
+                UI_HIDDEN.store(true, Ordering::Relaxed);
+                log_line(&format!(
+                    "toggle applied hidden=true prefs noUi={} noHuds={} noUnitHuds={}",
+                    pref_state.no_ui, pref_state.no_huds, pref_state.no_unit_huds
+                ));
+                match apply_tavern_hidden_cleanup(game, true) {
+                    Ok(changed) if changed > 0 => {
+                        log_line(&format!("hid {changed} Tavern target(s)"))
+                    }
+                    Ok(_) => {}
+                    Err(err) => log_line(&format!("tavern cleanup skipped: {err}")),
+                }
+                match apply_dialog_hidden_state(game, true, true) {
+                    Ok(true) => log_line("hid dialog window"),
+                    Ok(false) => {}
+                    Err(err) => log_line(&format!("dialog cleanup skipped: {err}")),
+                }
+            }
+            Err(err) => log_line(&format!("toggle skipped: {err}")),
+        }
+    }
+}
+
+unsafe extern "system" fn layer_element_set_visible_detour(
+    object: *mut VDynamic,
+    visible: i32,
+) -> i32 {
+    let original_addr = ORIGINAL_LAYER_ELEMENT_SET_VISIBLE.load(Ordering::Relaxed);
+    if original_addr == 0 {
+        return 0;
+    }
+    let original: ObjectSetVisibleFn = std::mem::transmute(original_addr);
+    if visible != 0
+        && REQUESTED_HIDDEN.load(Ordering::Relaxed)
+        && cached_target_contains(dialog_target_cache(), object as usize)
+    {
+        return original(object, 0);
+    }
+    original(object, visible)
+}
+
+unsafe extern "system" fn element_on_over_detour(object: *mut VDynamic, hovered: i32) {
+    let original_addr = ORIGINAL_ELEMENT_ON_OVER.load(Ordering::Relaxed);
+    if original_addr == 0 {
+        return;
+    }
+    let original: ElementOnOverFn = std::mem::transmute(original_addr);
+    if !hidden_active() {
+        original(object, hovered);
+        return;
+    }
+
+    let prefs_addr = PREFS_OBJECT_PTR.load(Ordering::Relaxed);
+    let bool_type_addr = PREF_BOOL_TYPE_PTR.load(Ordering::Relaxed);
+    if prefs_addr == 0 || bool_type_addr == 0 {
+        original(object, hovered);
+        return;
+    }
+
+    let Ok(api) = resolve_hashlink() else {
+        original(object, hovered);
+        return;
+    };
+    let prefs = prefs_addr as *mut VDynamic;
+    let bool_type = bool_type_addr as *mut HlType;
+    let hashes = hashes(api);
+    let prev_no_ui = read_pref_bool(api, prefs, hashes.no_ui, bool_type);
+    let prev_no_unit_huds = read_pref_bool(api, prefs, hashes.no_unit_huds, bool_type);
+    if prev_no_ui || prev_no_unit_huds {
+        write_pref_bool(api, prefs, hashes.no_ui, bool_type, false);
+        write_pref_bool(api, prefs, hashes.no_unit_huds, bool_type, false);
+        original(object, hovered);
+        write_pref_bool(
+            api,
+            prefs,
+            hashes.no_unit_huds,
+            bool_type,
+            prev_no_unit_huds,
+        );
+        write_pref_bool(api, prefs, hashes.no_ui, bool_type, prev_no_ui);
+        return;
+    }
+
+    original(object, hovered);
+}
+
+fn apply_pref_hidden_state(game: *mut VDynamic, hidden: bool) -> Result<PrefState, String> {
+    let api = resolve_hashlink()?;
+    set_ui_prefs(api, game, hidden)
+}
+
+fn apply_tavern_hidden_cleanup(game: *mut VDynamic, log_targets: bool) -> Result<usize, String> {
+    let api = resolve_hashlink()?;
+    let targets = match gather_tavern_targets(api, game) {
+        Ok(targets) => targets,
+        Err(err) => {
+            if log_targets {
+                log_line(&format!("tavern target gather skipped: {err}"));
+            }
+            clear_hidden_targets();
+            return Ok(0);
+        }
+    };
+    if targets.is_empty() {
+        clear_hidden_targets();
+        return Ok(0);
+    }
+    store_hidden_targets(&targets);
+    apply_visibility_to_targets(api, &targets, false, log_targets)
+}
+
+fn restore_tavern_hidden_state(game: *mut VDynamic) -> Result<usize, String> {
+    let api = resolve_hashlink()?;
+    let regions = collect_regions();
+    let mut targets = load_valid_cached_targets(&regions);
+    if let Ok(current_targets) = gather_tavern_targets(api, game) {
+        targets = merge_targets(targets, current_targets);
+    } else {
+        log_line("tavern show gather skipped");
+    }
+    let changed = if targets.is_empty() {
+        0
+    } else {
+        apply_visibility_to_targets(api, &targets, true, true)?
+    };
+    clear_hidden_targets();
+    Ok(changed)
+}
+
+fn apply_dialog_hidden_state(
+    game: *mut VDynamic,
+    hidden: bool,
+    log_targets: bool,
+) -> Result<bool, String> {
+    let api = resolve_hashlink()?;
+    let mut targets = Vec::new();
+    if let Some(dialog) = find_dialog_window(api, game)? {
+        targets.push(UiTarget {
+            label: "mode.currentWindow.dialog",
+            object: dialog,
+            kind: VisualKind::H2d,
+        });
+    }
+    targets.extend(find_leave_button_targets(api, game)?);
+    targets.extend(find_scene_exit_targets(api, game)?);
+    if targets.is_empty() {
+        if hidden {
+            clear_dialog_targets();
+        }
+        return Ok(false);
+    }
+
+    if hidden {
+        store_dialog_targets(&targets);
+    }
+
+    let changed = apply_visibility_to_targets(api, &targets, !hidden, log_targets)?;
+    if changed > 0 && log_targets {
+        log_line(&format!(
+            "dialog/leave visibility set to {}",
+            if hidden { 0 } else { 1 }
+        ));
+    }
+    Ok(true)
+}
+
+fn merge_targets(mut existing: Vec<UiTarget>, extra: Vec<UiTarget>) -> Vec<UiTarget> {
+    let mut seen: HashSet<usize> = existing
+        .iter()
+        .map(|target| target.object as usize)
+        .collect();
+    for target in extra {
+        if seen.insert(target.object as usize) {
+            existing.push(target);
+        }
+    }
+    existing
+}
+
+fn restore_pref_state(game: *mut VDynamic) -> Result<PrefState, String> {
+    let api = resolve_hashlink()?;
+    set_ui_prefs(api, game, false)
+}
+
+fn hidden_active() -> bool {
+    UI_HIDDEN.load(Ordering::Relaxed) || PREFS_SNAPSHOT_VALID.load(Ordering::Relaxed)
+}
+fn apply_visibility_to_targets(
+    api: &HashLinkApi,
+    targets: &[UiTarget],
+    visible: bool,
+    log_targets: bool,
+) -> Result<usize, String> {
+    let set_visible_2d = resolve_object_set_visible(api)?;
+    let set_visible_3d = resolve_scene_object_set_visible(api)?;
+    let set_visible_layer = resolve_layer_element_set_visible(api)?;
+    let mut changed = 0usize;
+    let hashes = if log_targets { Some(hashes(api)) } else { None };
+    for target in targets {
+        let (before_visible, visible_type) = if let Some(hashes) = hashes {
+            let visible_type =
+                lookup_field_type(unsafe { (*target.object).t }, hashes.visible, "visible")
+                    .ok_or_else(|| format!("{} is missing a visible field", target.label))?;
+            let before_visible =
+                unsafe { (api.dyn_geti)(target.object, hashes.visible, visible_type) };
+            (Some(before_visible), Some(visible_type))
+        } else {
+            (None, None)
+        };
+        match target.kind {
+            VisualKind::H2d => unsafe {
+                if type_inherits_named((*target.object).t, "ui.comp.LayerElement") {
+                    set_visible_layer(target.object, if visible { 1 } else { 0 });
+                } else {
+                    set_visible_2d(target.object, if visible { 1 } else { 0 });
+                }
+            },
+            VisualKind::H3d => unsafe {
+                set_visible_3d(target.object, if visible { 1 } else { 0 });
+            },
+        }
+        if let (Some(hashes), Some(before_visible), Some(visible_type)) =
+            (hashes, before_visible, visible_type)
+        {
+            let after_visible =
+                unsafe { (api.dyn_geti)(target.object, hashes.visible, visible_type) };
+            log_line(&format!(
+                "calling {:?}.set_visible on {} visible {}->{}",
+                target.kind, target.label, before_visible, after_visible
+            ));
+        }
+        changed += 1;
+    }
+    Ok(changed)
+}
+
+fn hidden_target_cache() -> &'static Mutex<Vec<CachedTarget>> {
+    HIDDEN_TARGET_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn dialog_target_cache() -> &'static Mutex<Vec<CachedTarget>> {
+    DIALOG_TARGET_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn store_hidden_targets(targets: &[UiTarget]) {
+    if let Ok(mut cache) = hidden_target_cache().lock() {
+        cache.clear();
+        cache.extend(targets.iter().map(|target| CachedTarget {
+            label: target.label,
+            object: target.object as usize,
+            kind: target.kind,
+        }));
+    }
+}
+
+fn store_dialog_targets(targets: &[UiTarget]) {
+    if let Ok(mut cache) = dialog_target_cache().lock() {
+        cache.clear();
+        cache.extend(targets.iter().map(|target| CachedTarget {
+            label: target.label,
+            object: target.object as usize,
+            kind: target.kind,
+        }));
+    }
+}
+
+fn clear_hidden_targets() {
+    if let Ok(mut cache) = hidden_target_cache().lock() {
+        cache.clear();
+    }
+}
+
+fn clear_dialog_targets() {
+    if let Ok(mut cache) = dialog_target_cache().lock() {
+        cache.clear();
+    }
+}
+
+fn cached_target_contains(cache_ref: &Mutex<Vec<CachedTarget>>, address: usize) -> bool {
+    let Ok(cache) = cache_ref.lock() else {
+        return false;
+    };
+    cache.iter().any(|target| target.object == address)
+}
+
+fn load_valid_cached_targets(regions: &[MemoryRegion]) -> Vec<UiTarget> {
+    load_valid_cached_targets_from(hidden_target_cache(), regions)
+}
+
+fn load_valid_cached_targets_from(
+    cache_ref: &Mutex<Vec<CachedTarget>>,
+    regions: &[MemoryRegion],
+) -> Vec<UiTarget> {
+    let Ok(cache) = cache_ref.lock() else {
+        return Vec::new();
+    };
+
+    cache
+        .iter()
+        .filter_map(|target| {
+            if is_valid_dynamic_object(regions, target.object) {
+                Some(UiTarget {
+                    label: target.label,
+                    object: target.object as *mut VDynamic,
+                    kind: target.kind,
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn is_valid_dynamic_object(regions: &[MemoryRegion], address: usize) -> bool {
+    if !is_range_readable(regions, address, size_of::<VDynamic>()) {
+        return false;
+    }
+    let ty = unsafe { (*(address as *const VDynamic)).t as usize };
+    if ty == 0 || !is_range_readable(regions, ty, size_of::<HlType>()) {
+        return false;
+    }
+    let kind = unsafe { (*(ty as *const HlType)).kind };
+    matches!(kind, TYPE_KIND_OBJ | TYPE_KIND_STRUCT)
+}
+
+fn ensure_game_update_detour(api: &HashLinkApi) -> Result<HookSite, String> {
+    if DETOUR_INSTALLED.load(Ordering::Relaxed) {
+        return Ok(HookSite {
+            start: GAME_UPDATE_TARGET.load(Ordering::Relaxed) as usize,
+        });
+    }
+
+    let site = find_game_update_site(api)?;
+    log_line(&format!(
+        "installing detour at {:p}",
+        site.start as *const u8
+    ));
+    let trampoline = install_detour(site.start, game_update_detour as *const c_void)?;
+    ORIGINAL_GAME_UPDATE.store(trampoline as isize, Ordering::Relaxed);
+    GAME_UPDATE_TARGET.store(site.start as isize, Ordering::Relaxed);
+    Ok(site)
+}
+
+fn ensure_layer_element_visible_detour(api: &HashLinkApi) -> Result<(), String> {
+    if ORIGINAL_LAYER_ELEMENT_SET_VISIBLE.load(Ordering::Relaxed) != 0 {
+        return Ok(());
+    }
+    let site = resolve_layer_element_set_visible(api)?;
+    let target = site as usize;
+    log_line(&format!(
+        "installing LayerElement.set_visible detour at {:p}",
+        target as *const u8
+    ));
+    let trampoline = install_detour(target, layer_element_set_visible_detour as *const c_void)?;
+    ORIGINAL_LAYER_ELEMENT_SET_VISIBLE.store(trampoline as isize, Ordering::Relaxed);
+    Ok(())
+}
+
+fn ensure_element_on_over_detour(api: &HashLinkApi) -> Result<(), String> {
+    if ORIGINAL_ELEMENT_ON_OVER.load(Ordering::Relaxed) != 0 {
+        return Ok(());
+    }
+    let site = resolve_element_on_over(api)?;
+    let target = site as usize;
+    log_line(&format!(
+        "installing ent.p.Element.onOver detour at {:p}",
+        target as *const u8
+    ));
+    let trampoline = install_detour(target, element_on_over_detour as *const c_void)?;
+    ORIGINAL_ELEMENT_ON_OVER.store(trampoline as isize, Ordering::Relaxed);
+    Ok(())
+}
+
+fn find_game_update_site(api: &HashLinkApi) -> Result<HookSite, String> {
+    let runtime = find_runtime_context(api)?;
+    log_line(&format!(
+        "resolved runtime context main={:p} code={:p} module={:p}",
+        runtime.main_context as *const u8, runtime.code as *const u8, runtime.module as *const u8
+    ));
+
+    if let Some(site) = find_method_site_from_metadata(&runtime, "Game", "update") {
+        return Ok(site);
+    }
+    log_line("metadata lookup for Game.update failed, falling back to resolve_symbol scan");
+
+    let nfunctions = unsafe { (*(runtime.code as *const HlCode)).nfunctions };
+    if nfunctions <= 0 || nfunctions > 200_000 {
+        return Err(format!("invalid hl_code.nfunctions value: {nfunctions}"));
+    }
+    let functions_ptrs =
+        unsafe { *(runtime.module.wrapping_add(HL_MODULE_FUNCTIONS_PTRS_OFFSET) as *const usize) };
+    if functions_ptrs == 0 {
+        return Err("hl_module.functions_ptrs is null".to_string());
+    }
+
+    log_line(&format!(
+        "searching {} HashLink function pointers at {:p}",
+        nfunctions, functions_ptrs as *const u8
+    ));
+    for index in 0..(nfunctions as usize) {
+        let address =
+            unsafe { *(functions_ptrs.wrapping_add(index * size_of::<usize>()) as *const usize) };
+        if address == 0 {
+            continue;
+        }
+        if let Some(symbol) = resolve_symbol_string(api, address as *mut c_void) {
+            if symbol.starts_with(GAME_UPDATE_SYMBOL) {
+                log_line(&format!(
+                    "located Game.update entry={:p} index={} symbol={}",
+                    address as *const u8, index, symbol
+                ));
+                return Ok(HookSite { start: address });
+            }
+        }
+    }
+    Err("could not locate Game.update in hl_module.functions_ptrs".to_string())
+}
+
+fn find_method_site_from_metadata(
+    runtime: &RuntimeContext,
+    owner_type_name: &str,
+    field_name_wanted: &str,
+) -> Option<HookSite> {
+    let code = unsafe { &*(runtime.code as *const HlCode) };
+    if code.functions.is_null() {
+        log_line("hl_code.functions is null");
+        return None;
+    }
+
+    let nfunctions = code.nfunctions;
+    if nfunctions <= 0 || nfunctions > 200_000 {
+        log_line(&format!(
+            "hl_code.nfunctions metadata check failed: {nfunctions}"
+        ));
+        return None;
+    }
+
+    let functions_ptrs =
+        unsafe { *(runtime.module.wrapping_add(HL_MODULE_FUNCTIONS_PTRS_OFFSET) as *const usize) };
+    let functions_indexes = unsafe {
+        *(runtime
+            .module
+            .wrapping_add(HL_MODULE_FUNCTIONS_INDEXES_OFFSET) as *const usize)
+    };
+    if functions_ptrs == 0 || functions_indexes == 0 {
+        log_line("hl_module.functions_ptrs or functions_indexes is null");
+        return None;
+    }
+
+    for module_index in 0..(nfunctions as usize) {
+        let metadata_index =
+            unsafe { *((functions_indexes + module_index * size_of::<i32>()) as *const i32) };
+        if metadata_index < 0 || metadata_index >= nfunctions {
+            continue;
+        }
+        let function = unsafe { &*code.functions.add(metadata_index as usize) };
+        if function.obj.is_null() || function.field_name.is_null() {
+            continue;
+        }
+
+        let owner_name = read_utf16_ptr(unsafe { (*function.obj).name }, 128);
+        let field_name = read_utf16_ptr(function.field_name, 128);
+        if let (Some(owner_name), Some(field_name)) = (owner_name, field_name) {
+            if owner_name == owner_type_name && field_name == field_name_wanted {
+                let entry = unsafe {
+                    *((functions_ptrs + module_index * size_of::<usize>()) as *const usize)
+                };
+                if entry != 0 {
+                    log_line(&format!(
+                        "located {}.{} via metadata module_index={} metadata_index={} entry={:p}",
+                        owner_type_name,
+                        field_name_wanted,
+                        module_index,
+                        metadata_index,
+                        entry as *const u8
+                    ));
+                    return Some(HookSite { start: entry });
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_object_set_visible(api: &HashLinkApi) -> Result<ObjectSetVisibleFn, String> {
+    let existing = OBJECT_SET_VISIBLE.load(Ordering::Relaxed);
+    if existing != 0 {
+        return Ok(unsafe { std::mem::transmute::<isize, ObjectSetVisibleFn>(existing) });
+    }
+
+    let runtime = find_runtime_context(api)?;
+    let site = find_method_site_from_metadata(&runtime, "h2d.Object", "set_visible")
+        .ok_or_else(|| "could not locate h2d.Object.set_visible".to_string())?;
+    OBJECT_SET_VISIBLE.store(site.start as isize, Ordering::Relaxed);
+    Ok(unsafe { std::mem::transmute::<usize, ObjectSetVisibleFn>(site.start) })
+}
+
+fn resolve_scene_object_set_visible(api: &HashLinkApi) -> Result<ObjectSetVisibleFn, String> {
+    let existing = SCENE_OBJECT_SET_VISIBLE.load(Ordering::Relaxed);
+    if existing != 0 {
+        return Ok(unsafe { std::mem::transmute::<isize, ObjectSetVisibleFn>(existing) });
+    }
+
+    let runtime = find_runtime_context(api)?;
+    let site = find_method_site_from_metadata(&runtime, "h3d.scene.Object", "set_visible")
+        .ok_or_else(|| "could not locate h3d.scene.Object.set_visible".to_string())?;
+    SCENE_OBJECT_SET_VISIBLE.store(site.start as isize, Ordering::Relaxed);
+    Ok(unsafe { std::mem::transmute::<usize, ObjectSetVisibleFn>(site.start) })
+}
+
+fn resolve_layer_element_set_visible(api: &HashLinkApi) -> Result<ObjectSetVisibleFn, String> {
+    let existing = LAYER_ELEMENT_SET_VISIBLE.load(Ordering::Relaxed);
+    if existing != 0 {
+        return Ok(unsafe { std::mem::transmute::<isize, ObjectSetVisibleFn>(existing) });
+    }
+
+    let runtime = find_runtime_context(api)?;
+    let site = find_method_site_from_metadata(&runtime, "ui.comp.LayerElement", "set_visible")
+        .ok_or_else(|| "could not locate ui.comp.LayerElement.set_visible".to_string())?;
+    LAYER_ELEMENT_SET_VISIBLE.store(site.start as isize, Ordering::Relaxed);
+    Ok(unsafe { std::mem::transmute::<usize, ObjectSetVisibleFn>(site.start) })
+}
+
+fn resolve_element_on_over(api: &HashLinkApi) -> Result<ElementOnOverFn, String> {
+    let existing = ELEMENT_ON_OVER.load(Ordering::Relaxed);
+    if existing != 0 {
+        return Ok(unsafe { std::mem::transmute::<isize, ElementOnOverFn>(existing) });
+    }
+
+    let runtime = find_runtime_context(api)?;
+    let site = find_method_site_from_metadata(&runtime, "ent.p.Element", "onOver")
+        .ok_or_else(|| "could not locate ent.p.Element.onOver".to_string())?;
+    ELEMENT_ON_OVER.store(site.start as isize, Ordering::Relaxed);
+    Ok(unsafe { std::mem::transmute::<usize, ElementOnOverFn>(site.start) })
+}
+
+fn set_ui_prefs(api: &HashLinkApi, game: *mut VDynamic, hidden: bool) -> Result<PrefState, String> {
+    let runtime = find_runtime_context(api)?;
+    let hashes = hashes(api);
+    let prefs = resolve_prefs_object(api, &runtime, hashes)
+        .ok_or_else(|| "could not resolve static PREFS object".to_string())?;
+    let Some(bool_type) = resolve_pref_bool_type(api, game, prefs, hashes.no_ui, "noUi") else {
+        log_line(&format!(
+            "$Game.PREFS fields visible to runtime: {}",
+            describe_field_names(unsafe { (*prefs).t })
+        ));
+        return Err(
+            "$Game.PREFS.noUi field missing and no bool type fallback available".to_string(),
+        );
+    };
+
+    PREFS_OBJECT_PTR.store(prefs as isize, Ordering::Relaxed);
+    PREF_BOOL_TYPE_PTR.store(bool_type as isize, Ordering::Relaxed);
+
+    if hidden && !PREFS_SNAPSHOT_VALID.swap(true, Ordering::Relaxed) {
+        PREV_NO_UI.store(
+            read_pref_bool(api, prefs, hashes.no_ui, bool_type),
+            Ordering::Relaxed,
+        );
+        PREV_NO_HUDS.store(
+            read_pref_bool(api, prefs, hashes.no_huds, bool_type),
+            Ordering::Relaxed,
+        );
+        PREV_NO_UNIT_HUDS.store(
+            read_pref_bool(api, prefs, hashes.no_unit_huds, bool_type),
+            Ordering::Relaxed,
+        );
+        log_line("captured previous UI pref snapshot");
+    }
+
+    let target = if hidden {
+        PrefState {
+            no_ui: true,
+            no_huds: true,
+            no_unit_huds: true,
+        }
+    } else {
+        let restore = if PREFS_SNAPSHOT_VALID.load(Ordering::Relaxed) {
+            PrefState {
+                no_ui: PREV_NO_UI.load(Ordering::Relaxed),
+                no_huds: PREV_NO_HUDS.load(Ordering::Relaxed),
+                no_unit_huds: PREV_NO_UNIT_HUDS.load(Ordering::Relaxed),
+            }
+        } else {
+            PrefState {
+                no_ui: false,
+                no_huds: false,
+                no_unit_huds: false,
+            }
+        };
+        PREFS_SNAPSHOT_VALID.store(false, Ordering::Relaxed);
+        restore
+    };
+
+    write_pref_bool(api, prefs, hashes.no_ui, bool_type, target.no_ui);
+    write_pref_bool(api, prefs, hashes.no_huds, bool_type, target.no_huds);
+    write_pref_bool(
+        api,
+        prefs,
+        hashes.no_unit_huds,
+        bool_type,
+        target.no_unit_huds,
+    );
+
+    Ok(PrefState {
+        no_ui: read_pref_bool(api, prefs, hashes.no_ui, bool_type),
+        no_huds: read_pref_bool(api, prefs, hashes.no_huds, bool_type),
+        no_unit_huds: read_pref_bool(api, prefs, hashes.no_unit_huds, bool_type),
+    })
+}
+
+fn resolve_pref_bool_type(
+    api: &HashLinkApi,
+    game: *mut VDynamic,
+    prefs: *mut VDynamic,
+    field_hash: i32,
+    field_name: &str,
+) -> Option<*mut HlType> {
+    lookup_field_type(unsafe { (*prefs).t }, field_hash, field_name)
+        .or_else(|| lookup_field_type_by_hash(unsafe { (*prefs).t }, field_hash))
+        .or_else(|| resolve_bool_type_from_game(api, game))
+}
+
+fn read_pref_bool(
+    api: &HashLinkApi,
+    prefs: *mut VDynamic,
+    field_hash: i32,
+    bool_type: *mut HlType,
+) -> bool {
+    unsafe { (api.dyn_geti)(prefs, field_hash, bool_type) != 0 }
+}
+
+fn write_pref_bool(
+    api: &HashLinkApi,
+    prefs: *mut VDynamic,
+    field_hash: i32,
+    bool_type: *mut HlType,
+    value: bool,
+) {
+    unsafe {
+        (api.dyn_seti)(prefs, field_hash, bool_type, if value { 1 } else { 0 });
+    }
+}
+
+fn resolve_bool_type_from_game(api: &HashLinkApi, game: *mut VDynamic) -> Option<*mut HlType> {
+    let hashes = hashes(api);
+    let global_ui = dyn_get_object(api, game, hashes.global_ui, "globalUI")?;
+    let root = dyn_get_object(api, global_ui, hashes.root, "root")?;
+    let bool_type = lookup_field_type(unsafe { (*root).t }, hashes.visible, "visible")?;
+    log_line("using h2d.Object.visible type as bool fallback for PREFS.noUi");
+    Some(bool_type)
+}
+
+fn resolve_prefs_object(
+    api: &HashLinkApi,
+    runtime: &RuntimeContext,
+    hashes: Hashes,
+) -> Option<*mut VDynamic> {
+    for owner in ["$Game", "Game", "$Main", "Main"] {
+        if let Some(static_obj) = resolve_static_object(runtime, owner) {
+            if let Some(prefs) = dyn_get_object(api, static_obj, hashes.prefs, "PREFS") {
+                log_line(&format!("resolved {owner}.PREFS"));
+                return Some(prefs);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_static_object(runtime: &RuntimeContext, owner_type_name: &str) -> Option<*mut VDynamic> {
+    let code = unsafe { &*(runtime.code as *const HlCode) };
+    if code.types.is_null() || code.ntypes <= 0 {
+        return None;
+    }
+
+    for index in 0..(code.ntypes as usize) {
+        let ty = unsafe { code.types.add(index) };
+        let kind = unsafe { (*ty).kind };
+        if kind != TYPE_KIND_OBJ && kind != TYPE_KIND_STRUCT {
+            continue;
+        }
+        let type_obj = unsafe { (*ty).data as *mut HlTypeObj };
+        if type_obj.is_null() {
+            continue;
+        }
+        let Some(type_name) = read_utf16_ptr(unsafe { (*type_obj).name }, 128) else {
+            continue;
+        };
+        if !static_type_name_matches(&type_name, owner_type_name)
+            || unsafe { (*type_obj).global_value.is_null() }
+        {
+            continue;
+        }
+        let value = unsafe { *(*type_obj).global_value };
+        if !value.is_null() {
+            log_line(&format!(
+                "resolved static object {} at {:p}",
+                owner_type_name, value as *const u8
+            ));
+            return Some(value as *mut VDynamic);
+        }
+    }
+
+    None
+}
+
+fn static_type_name_matches(actual: &str, expected: &str) -> bool {
+    actual == expected || actual.trim_start_matches('$') == expected.trim_start_matches('$')
+}
+
+fn install_detour(target: usize, detour: *const c_void) -> Result<usize, String> {
+    let patch_len = decode_patch_len(target)?;
+    log_line(&format!(
+        "decoded patch length={} at {:p}",
+        patch_len, target as *const u8
+    ));
+    let trampoline_size = patch_len + PATCH_JUMP_SIZE;
+    let trampoline = unsafe {
+        VirtualAlloc(
+            null_mut(),
+            trampoline_size,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+        )
+    } as *mut u8;
+    if trampoline.is_null() {
+        return Err(format!("VirtualAlloc for trampoline failed: {}", unsafe {
+            GetLastError()
+        }));
+    }
+    log_line(&format!(
+        "allocated trampoline at {trampoline:p} size={trampoline_size}"
+    ));
+
+    unsafe {
+        copy_nonoverlapping(target as *const u8, trampoline, patch_len);
+        write_abs_jump(
+            trampoline.add(patch_len),
+            (target + patch_len) as *const c_void,
+        );
+    }
+
+    let suspended = suspend_other_threads()?;
+    log_line(&format!(
+        "suspended {} peer threads for patch",
+        suspended.len()
+    ));
+    let patch_result = patch_code(target as *mut u8, patch_len, detour);
+    resume_threads(&suspended);
+    patch_result?;
+
+    Ok(trampoline as usize)
+}
+
+fn decode_patch_len(target: usize) -> Result<usize, String> {
+    let bytes = unsafe { slice::from_raw_parts(target as *const u8, 64) };
+    let mut decoder = Decoder::with_ip(64, bytes, target as u64, DecoderOptions::NONE);
+    let mut total_len = 0usize;
+    while decoder.can_decode() && total_len < PATCH_JUMP_SIZE {
+        let instruction = decoder.decode();
+        let len = instruction.len();
+        if len == 0 {
+            break;
+        }
+        total_len += len;
+    }
+    if total_len < PATCH_JUMP_SIZE {
+        Err(format!(
+            "could not decode enough instructions for detour at {:p}",
+            target as *const u8
+        ))
+    } else {
+        Ok(total_len)
+    }
+}
+
+fn patch_code(target: *mut u8, patch_len: usize, detour: *const c_void) -> Result<(), String> {
+    let mut old_protect = 0u32;
+    let ok = unsafe {
+        VirtualProtect(
+            target as *const c_void,
+            patch_len,
+            PAGE_EXECUTE_READWRITE,
+            &mut old_protect,
+        )
+    };
+    if ok == 0 {
+        return Err(format!("VirtualProtect failed: {}", unsafe {
+            GetLastError()
+        }));
+    }
+
+    unsafe {
+        write_abs_jump(target, detour);
+        for index in PATCH_JUMP_SIZE..patch_len {
+            *target.add(index) = 0x90;
+        }
+        FlushInstructionCache(GetCurrentProcess(), target as *const c_void, patch_len);
+    }
+
+    let mut restored = 0u32;
+    unsafe {
+        VirtualProtect(
+            target as *const c_void,
+            patch_len,
+            old_protect,
+            &mut restored,
+        );
+    }
+    Ok(())
+}
+
+unsafe fn write_abs_jump(target: *mut u8, destination: *const c_void) {
+    *target.add(0) = 0x48;
+    *target.add(1) = 0xB8;
+    *(target.add(2) as *mut u64) = destination as usize as u64;
+    *target.add(10) = 0xFF;
+    *target.add(11) = 0xE0;
+}
+
+fn suspend_other_threads() -> Result<Vec<HANDLE>, String> {
+    let current_pid = unsafe { GetCurrentProcessId() };
+    let current_tid = unsafe { GetCurrentThreadId() };
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "CreateToolhelp32Snapshot(threads) failed: {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    let _snapshot = HandleGuard(snapshot);
+
+    let mut entry: THREADENTRY32 = unsafe { zeroed() };
+    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+    let mut handles = Vec::new();
+
+    let mut ok = unsafe { Thread32First(snapshot, &mut entry) };
+    while ok != 0 {
+        if entry.th32OwnerProcessID == current_pid && entry.th32ThreadID != current_tid {
+            let handle = unsafe {
+                OpenThread(
+                    THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION,
+                    0,
+                    entry.th32ThreadID,
+                )
+            };
+            if !handle.is_null() {
+                unsafe {
+                    SuspendThread(handle);
+                }
+                handles.push(handle);
+            }
+        }
+        ok = unsafe { Thread32Next(snapshot, &mut entry) };
+    }
+
+    Ok(handles)
+}
+
+fn resume_threads(handles: &[HANDLE]) {
+    for handle in handles {
+        if !handle.is_null() {
+            unsafe {
+                ResumeThread(*handle);
+                CloseHandle(*handle);
+            }
+        }
+    }
+}
+
+fn find_runtime_context(api: &HashLinkApi) -> Result<RuntimeContext, String> {
+    let regions = collect_regions();
+    let hlboot_addr = unsafe { (*(api.setup as *const HlSetup)).file_path as usize };
+    if hlboot_addr == 0 {
+        return Err("hl_setup.file_path is null".to_string());
+    }
+    if !is_range_readable(&regions, hlboot_addr, size_of::<u16>()) {
+        return Err("hl_setup.file_path is not readable".to_string());
+    }
+    let hlboot_desc = read_utf16_prefix(hlboot_addr, 260);
+    log_line(&format!(
+        "using hl_setup.file_path {:p} value={}",
+        hlboot_addr as *const u8, hlboot_desc
+    ));
+    let mut matches = 0usize;
+    for region in regions
+        .iter()
+        .filter(|region| region.readable && region.writable)
+    {
+        let mut address = region.base;
+        let end = region
+            .base
+            .saturating_add(region.size.saturating_sub(size_of::<usize>()));
+        while address <= end {
+            let current = unsafe { *(address as *const usize) };
+            if current == hlboot_addr {
+                matches += 1;
+                if matches <= 4 {
+                    log_line(&format!(
+                        "candidate main_context at {:p}",
+                        address as *const u8
+                    ));
+                }
+                if let Some(runtime) = validate_runtime_context(&regions, address) {
+                    return Ok(runtime);
+                }
+            }
+            address = address.saturating_add(size_of::<usize>());
+        }
+    }
+    Err(format!(
+        "could not resolve HashLink main_context from hlboot.dat pointer (candidates={matches})"
+    ))
+}
+
+fn validate_runtime_context(
+    regions: &[MemoryRegion],
+    main_context: usize,
+) -> Option<RuntimeContext> {
+    let code =
+        read_usize_if_readable(regions, main_context.wrapping_add(MAIN_CONTEXT_CODE_OFFSET))?;
+    let module = read_usize_if_readable(
+        regions,
+        main_context.wrapping_add(MAIN_CONTEXT_MODULE_OFFSET),
+    )?;
+    if code == 0 || module == 0 {
+        return None;
+    }
+
+    let version = read_i32_if_readable(regions, code.wrapping_add(HL_CODE_VERSION_OFFSET))?;
+    if !(3..=5).contains(&version) {
+        return None;
+    }
+
+    let nfunctions = read_i32_if_readable(regions, code.wrapping_add(HL_CODE_NFUNCTIONS_OFFSET))?;
+    if nfunctions <= 0 || nfunctions > 200_000 {
+        return None;
+    }
+
+    let functions_ptrs = read_usize_if_readable(
+        regions,
+        module.wrapping_add(HL_MODULE_FUNCTIONS_PTRS_OFFSET),
+    )?;
+    if functions_ptrs == 0 {
+        return None;
+    }
+    if !is_range_readable(regions, functions_ptrs, size_of::<usize>()) {
+        return None;
+    }
+
+    Some(RuntimeContext {
+        main_context,
+        code,
+        module,
+    })
+}
+
+fn read_usize_if_readable(regions: &[MemoryRegion], address: usize) -> Option<usize> {
+    if !is_range_readable(regions, address, size_of::<usize>()) {
+        return None;
+    }
+    Some(unsafe { *(address as *const usize) })
+}
+
+fn read_i32_if_readable(regions: &[MemoryRegion], address: usize) -> Option<i32> {
+    if !is_range_readable(regions, address, size_of::<i32>()) {
+        return None;
+    }
+    Some(unsafe { *(address as *const i32) })
+}
+
+fn is_range_readable(regions: &[MemoryRegion], address: usize, len: usize) -> bool {
+    let end = address.checked_add(len).unwrap_or(usize::MAX);
+    regions.iter().any(|region| {
+        region.readable && address >= region.base && end <= region.base.saturating_add(region.size)
+    })
+}
+
+fn read_utf16_prefix(address: usize, max_units: usize) -> String {
+    let mut units = Vec::new();
+    for index in 0..max_units {
+        let unit = unsafe { *((address + index * size_of::<u16>()) as *const u16) };
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn read_utf16_ptr(ptr: *const u16, max_units: usize) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut units = Vec::new();
+    for index in 0..max_units {
+        let unit = unsafe { *ptr.add(index) };
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn resolve_hashlink() -> Result<&'static HashLinkApi, String> {
+    if let Some(api) = HASHLINK.get() {
+        return Ok(api);
+    }
+
+    let api = unsafe {
+        let module = GetModuleHandleW(wide_nul("libhl.dll").as_ptr());
+        if module.is_null() {
+            return Err("libhl.dll is not loaded".to_string());
+        }
+        let setup = GetProcAddress(module, c"hl_setup".as_ptr() as *const u8)
+            .ok_or_else(|| "missing libhl export hl_setup".to_string())?
+            as *const HlSetup;
+        if setup.is_null() || (*setup).resolve_symbol.is_none() {
+            return Err("hl_setup.resolve_symbol is not initialized".to_string());
+        }
+
+        HashLinkApi {
+            hash_utf8: load_export(module, b"hl_hash_utf8\0")?,
+            dyn_geti: load_export(module, b"hl_dyn_geti\0")?,
+            dyn_getp: load_export(module, b"hl_dyn_getp\0")?,
+            dyn_seti: load_export(module, b"hl_dyn_seti\0")?,
+            setup: setup as usize,
+        }
+    };
+
+    let _ = HASHLINK.set(api);
+    Ok(HASHLINK.get().expect("hashlink api initialized"))
+}
+
+unsafe fn load_export<T>(module: HMODULE, name: &[u8]) -> Result<T, String> {
+    let ptr = GetProcAddress(module, name.as_ptr()).ok_or_else(|| {
+        format!(
+            "missing libhl export {}",
+            String::from_utf8_lossy(&name[..name.len() - 1])
+        )
+    })?;
+    Ok(std::mem::transmute_copy(&ptr))
+}
+
+fn resolve_symbol_string(api: &HashLinkApi, addr: *mut c_void) -> Option<String> {
+    let resolve_symbol = unsafe { (*(api.setup as *const HlSetup)).resolve_symbol? };
+    let mut out = [0u16; SYMBOL_BUFFER_LEN];
+    let mut out_size = SYMBOL_BUFFER_LEN as i32;
+    let ptr = unsafe { resolve_symbol(addr, out.as_mut_ptr(), &mut out_size) };
+    if ptr.is_null() || out_size <= 0 {
+        return None;
+    }
+    let len = out_size as usize;
+    Some(String::from_utf16_lossy(&out[..len]))
+}
+
+fn hashes(api: &HashLinkApi) -> Hashes {
+    *HASHES.get_or_init(|| Hashes {
+        global_ui: hash(api, "globalUI"),
+        mode: hash(api, "mode"),
+        prefs: hash(api, "PREFS"),
+        root: hash(api, "root"),
+        parent: hash(api, "parent"),
+        current_window: hash(api, "currentWindow"),
+        windows: hash(api, "windows"),
+        length: hash(api, "length"),
+        array: hash(api, "array"),
+        visible: hash(api, "visible"),
+        no_ui: hash(api, "noUi"),
+        no_huds: hash(api, "noHuds"),
+        no_unit_huds: hash(api, "noUnitHuds"),
+        camp_window: hash(api, "campWindow"),
+        tavern_window: hash(api, "tavernWindow"),
+        rest: hash(api, "rest"),
+        lock: hash(api, "lock"),
+        reserve_container: hash(api, "reserveContainer"),
+        tavern_inventory: hash(api, "tavernInventory"),
+        tavern_cant_produce: hash(api, "tavernCantProduce"),
+        leave_button: hash(api, "leaveButton"),
+        content: hash(api, "content"),
+        exit: hash(api, "exit"),
+        focus_entry: hash(api, "focusEntry"),
+        dragged_entry: hash(api, "draggedEntry"),
+        hud_container: hash(api, "hudContainer"),
+        assignment_hud: hash(api, "assignmentHud"),
+        tool_status: hash(api, "toolStatus"),
+        assignment_counter: hash(api, "assignmentCounter"),
+        assignment_job: hash(api, "assignmentJob"),
+        assigned_portrait: hash(api, "assignedPortrait"),
+    })
+}
+
+fn hash(api: &HashLinkApi, name: &str) -> i32 {
+    let c_name = std::ffi::CString::new(name).expect("static field hash");
+    unsafe { (api.hash_utf8)(c_name.as_ptr()) }
+}
+
+fn gather_tavern_targets(api: &HashLinkApi, game: *mut VDynamic) -> Result<Vec<UiTarget>, String> {
+    if game.is_null() {
+        return Err("Game pointer is null".to_string());
+    }
+
+    let hashes = hashes(api);
+    let mode = dyn_get_object(api, game, hashes.mode, "mode")
+        .ok_or_else(|| "Game.mode is null".to_string())?;
+
+    let mut collector = TargetCollector::new(api, hashes);
+    collector.collect(mode, "mode.campWindow", hashes.camp_window, "campWindow");
+    collector.collect(
+        mode,
+        "mode.tavernWindow",
+        hashes.tavern_window,
+        "tavernWindow",
+    );
+
+    if let Some(rest) = dyn_get_object(api, mode, hashes.rest, "rest") {
+        collector.collect(rest, "mode.rest.lock", hashes.lock, "lock");
+    }
+    if let Some(camp_window) = dyn_get_object(api, mode, hashes.camp_window, "campWindow") {
+        collector.collect(
+            camp_window,
+            "mode.campWindow.reserveContainer",
+            hashes.reserve_container,
+            "reserveContainer",
+        );
+    }
+    if let Some(tavern_window) = dyn_get_object(api, mode, hashes.tavern_window, "tavernWindow") {
+        collector.collect(
+            tavern_window,
+            "mode.tavernWindow.tavernInventory",
+            hashes.tavern_inventory,
+            "tavernInventory",
+        );
+        collector.collect(
+            tavern_window,
+            "mode.tavernWindow.tavernCantProduce",
+            hashes.tavern_cant_produce,
+            "tavernCantProduce",
+        );
+    }
+    collector.collect_entry(dyn_get_object(api, mode, hashes.focus_entry, "focusEntry"));
+    collector.collect_entry(dyn_get_object(
+        api,
+        mode,
+        hashes.dragged_entry,
+        "draggedEntry",
+    ));
+
+    let targets = collector.finish();
+    if targets.is_empty() {
+        return Err("no leftover UI targets were resolved".to_string());
+    }
+    Ok(targets)
+}
+
+fn find_dialog_window(
+    api: &HashLinkApi,
+    game: *mut VDynamic,
+) -> Result<Option<*mut VDynamic>, String> {
+    if game.is_null() {
+        return Err("Game pointer is null".to_string());
+    }
+
+    let hashes = hashes(api);
+    let mode = dyn_get_object(api, game, hashes.mode, "mode")
+        .ok_or_else(|| "Game.mode is null".to_string())?;
+    let regions = collect_regions();
+    let Some(current) = dyn_get_object(api, mode, hashes.current_window, "currentWindow") else {
+        return find_dialog_window_in_mode_windows(api, hashes, mode, &regions);
+    };
+    if is_valid_dynamic_object(&regions, current as usize)
+        && resolve_visual_kind(current).is_some()
+        && type_inherits_named(unsafe { (*current).t }, "ui.win.Dialog")
+    {
+        return Ok(Some(current));
+    }
+    find_dialog_window_in_mode_windows(api, hashes, mode, &regions)
+}
+
+fn find_dialog_window_in_mode_windows(
+    api: &HashLinkApi,
+    hashes: Hashes,
+    mode: *mut VDynamic,
+    regions: &[MemoryRegion],
+) -> Result<Option<*mut VDynamic>, String> {
+    let Some(windows) = dyn_get_object(api, mode, hashes.windows, "windows") else {
+        return Ok(None);
+    };
+    let Some(length_type) = lookup_field_type(unsafe { (*windows).t }, hashes.length, "length")
+    else {
+        return Ok(None);
+    };
+    let Some(array_type) = lookup_field_type(unsafe { (*windows).t }, hashes.array, "array") else {
+        return Ok(None);
+    };
+
+    let length = unsafe { (api.dyn_geti)(windows, hashes.length, length_type) };
+    if !(1..=128).contains(&length) {
+        return Ok(None);
+    }
+
+    let values_ptr =
+        unsafe { (api.dyn_getp)(windows, hashes.array, array_type) } as *const *mut c_void;
+    if values_ptr.is_null() {
+        return Ok(None);
+    }
+
+    for index in 0..(length as usize) {
+        let value = unsafe { *values_ptr.add(index) } as usize;
+        if value == 0 || !is_valid_dynamic_object(regions, value) {
+            continue;
+        }
+        let candidate = value as *mut VDynamic;
+        if resolve_visual_kind(candidate).is_some()
+            && type_inherits_named(unsafe { (*candidate).t }, "ui.win.Dialog")
+        {
+            log_line("resolved dialog window from mode.windows fallback");
+            return Ok(Some(candidate));
+        }
+    }
+
+    Ok(None)
+}
+
+fn find_leave_button_targets(
+    api: &HashLinkApi,
+    game: *mut VDynamic,
+) -> Result<Vec<UiTarget>, String> {
+    if game.is_null() {
+        return Err("Game pointer is null".to_string());
+    }
+
+    let hashes = hashes(api);
+    let mode = dyn_get_object(api, game, hashes.mode, "mode")
+        .ok_or_else(|| "Game.mode is null".to_string())?;
+    let regions = collect_regions();
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+
+    if let Some(current) = dyn_get_object(api, mode, hashes.current_window, "currentWindow") {
+        collect_leave_button_target(api, hashes, &regions, current, &mut seen, &mut targets);
+    }
+
+    let Some(windows) = dyn_get_object(api, mode, hashes.windows, "windows") else {
+        return Ok(targets);
+    };
+    let Some(length_type) = lookup_field_type(unsafe { (*windows).t }, hashes.length, "length")
+    else {
+        return Ok(targets);
+    };
+    let Some(array_type) = lookup_field_type(unsafe { (*windows).t }, hashes.array, "array") else {
+        return Ok(targets);
+    };
+
+    let length = unsafe { (api.dyn_geti)(windows, hashes.length, length_type) };
+    if !(1..=128).contains(&length) {
+        return Ok(targets);
+    }
+
+    let values_ptr =
+        unsafe { (api.dyn_getp)(windows, hashes.array, array_type) } as *const *mut c_void;
+    if values_ptr.is_null() {
+        return Ok(targets);
+    }
+
+    for index in 0..(length as usize) {
+        let value = unsafe { *values_ptr.add(index) } as usize;
+        if value == 0 || !is_valid_dynamic_object(&regions, value) {
+            continue;
+        }
+        collect_leave_button_target(
+            api,
+            hashes,
+            &regions,
+            value as *mut VDynamic,
+            &mut seen,
+            &mut targets,
+        );
+    }
+
+    Ok(targets)
+}
+
+fn find_scene_exit_targets(
+    api: &HashLinkApi,
+    game: *mut VDynamic,
+) -> Result<Vec<UiTarget>, String> {
+    if game.is_null() {
+        return Err("Game pointer is null".to_string());
+    }
+
+    let hashes = hashes(api);
+    let mode = dyn_get_object(api, game, hashes.mode, "mode")
+        .ok_or_else(|| "Game.mode is null".to_string())?;
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    let Some(content) = dyn_get_object_loose(api, mode, hashes.content, "content") else {
+        log_line("scene exit: mode.content not resolved");
+        return Ok(targets);
+    };
+    let Some(exit_button) = dyn_get_object_loose(api, content, hashes.exit, "exit") else {
+        log_line("scene exit: content.exit not resolved");
+        return Ok(targets);
+    };
+    let Some(kind) = resolve_visual_kind(exit_button) else {
+        log_line("scene exit: content.exit is not a visual object");
+        return Ok(targets);
+    };
+    seen.insert(exit_button as usize);
+    targets.push(UiTarget {
+        label: "mode.content.exit",
+        object: exit_button,
+        kind,
+    });
+    if let Some(parent) = dyn_get_object_loose(api, exit_button, hashes.parent, "parent") {
+        if let Some(parent_kind) = resolve_visual_kind(parent) {
+            if seen.insert(parent as usize) {
+                targets.push(UiTarget {
+                    label: "mode.content.exit.parent",
+                    object: parent,
+                    kind: parent_kind,
+                });
+            }
+        } else {
+            log_line("scene exit: content.exit.parent is not a visual object");
+        }
+    } else {
+        log_line("scene exit: content.exit.parent not resolved");
+    }
+    Ok(targets)
+}
+
+fn collect_leave_button_target(
+    api: &HashLinkApi,
+    hashes: Hashes,
+    regions: &[MemoryRegion],
+    owner: *mut VDynamic,
+    seen: &mut HashSet<usize>,
+    targets: &mut Vec<UiTarget>,
+) {
+    if owner.is_null() || !is_valid_dynamic_object(regions, owner as usize) {
+        return;
+    }
+    let Some(button) = dyn_get_object(api, owner, hashes.leave_button, "leaveButton") else {
+        return;
+    };
+    let Some(kind) = resolve_visual_kind(button) else {
+        return;
+    };
+    let addr = button as usize;
+    if seen.insert(addr) {
+        targets.push(UiTarget {
+            label: "window.leaveButton",
+            object: button,
+            kind,
+        });
+    }
+}
+
+impl<'a> TargetCollector<'a> {
+    fn new(api: &'a HashLinkApi, hashes: Hashes) -> Self {
+        Self {
+            api,
+            hashes,
+            seen: HashSet::new(),
+            targets: Vec::new(),
+        }
+    }
+
+    fn collect(
+        &mut self,
+        owner: *mut VDynamic,
+        label: &'static str,
+        field_hash: i32,
+        expected_name: &str,
+    ) {
+        if owner.is_null() {
+            return;
+        }
+        if let Some(object) = dyn_get_object(self.api, owner, field_hash, expected_name) {
+            self.push(label, object);
+        }
+    }
+
+    fn collect_entry(&mut self, entry: Option<*mut VDynamic>) {
+        let Some(entry) = entry else {
+            return;
+        };
+
+        self.collect(
+            entry,
+            "mode.entry.hudContainer",
+            self.hashes.hud_container,
+            "hudContainer",
+        );
+        self.collect(
+            entry,
+            "mode.entry.assignmentHud",
+            self.hashes.assignment_hud,
+            "assignmentHud",
+        );
+        self.collect(
+            entry,
+            "mode.entry.toolStatus",
+            self.hashes.tool_status,
+            "toolStatus",
+        );
+        self.collect(
+            entry,
+            "mode.entry.assignmentCounter",
+            self.hashes.assignment_counter,
+            "assignmentCounter",
+        );
+        self.collect(
+            entry,
+            "mode.entry.assignmentJob",
+            self.hashes.assignment_job,
+            "assignmentJob",
+        );
+        self.collect(
+            entry,
+            "mode.entry.assignedPortrait",
+            self.hashes.assigned_portrait,
+            "assignedPortrait",
+        );
+    }
+
+    fn push(&mut self, label: &'static str, object: *mut VDynamic) {
+        let Some(kind) = resolve_visual_kind(object) else {
+            return;
+        };
+        let addr = object as usize;
+        if self.seen.insert(addr) {
+            self.targets.push(UiTarget {
+                label,
+                object,
+                kind,
+            });
+        }
+    }
+
+    fn finish(self) -> Vec<UiTarget> {
+        self.targets
+    }
+}
+
+fn dyn_get_object(
+    api: &HashLinkApi,
+    object: *mut VDynamic,
+    field_hash: i32,
+    expected_name: &str,
+) -> Option<*mut VDynamic> {
+    if object.is_null() {
+        return None;
+    }
+    let field_type = lookup_field_type(unsafe { (*object).t }, field_hash, expected_name)?;
+    let value = unsafe { (api.dyn_getp)(object, field_hash, field_type) };
+    if value.is_null() {
+        None
+    } else {
+        Some(value as *mut VDynamic)
+    }
+}
+
+fn dyn_get_object_loose(
+    api: &HashLinkApi,
+    object: *mut VDynamic,
+    field_hash: i32,
+    expected_name: &str,
+) -> Option<*mut VDynamic> {
+    if object.is_null() {
+        return None;
+    }
+    let field_type = lookup_field_type(unsafe { (*object).t }, field_hash, expected_name)
+        .or_else(|| lookup_field_type_by_hash(unsafe { (*object).t }, field_hash))?;
+    let value = unsafe { (api.dyn_getp)(object, field_hash, field_type) };
+    if value.is_null() {
+        None
+    } else {
+        Some(value as *mut VDynamic)
+    }
+}
+
+fn resolve_visual_kind(object: *mut VDynamic) -> Option<VisualKind> {
+    if object.is_null() {
+        return None;
+    }
+    let ty = unsafe { (*object).t };
+    if type_inherits_named(ty, "h2d.Object") {
+        Some(VisualKind::H2d)
+    } else if type_inherits_named(ty, "h3d.scene.Object") {
+        Some(VisualKind::H3d)
+    } else {
+        None
+    }
+}
+
+fn type_inherits_named(mut ty: *mut HlType, expected_name: &str) -> bool {
+    while !ty.is_null() {
+        let kind = unsafe { (*ty).kind };
+        if kind != TYPE_KIND_OBJ && kind != TYPE_KIND_STRUCT {
+            return false;
+        }
+        let type_obj = unsafe { (*ty).data as *mut HlTypeObj };
+        if type_obj.is_null() {
+            return false;
+        }
+        if let Some(type_name) = read_utf16_ptr(unsafe { (*type_obj).name }, 128) {
+            if static_type_name_matches(&type_name, expected_name) {
+                return true;
+            }
+        }
+        ty = unsafe { (*type_obj).super_type };
+    }
+    false
+}
+
+fn lookup_field_type(
+    mut ty: *mut HlType,
+    field_hash: i32,
+    expected_name: &str,
+) -> Option<*mut HlType> {
+    while !ty.is_null() {
+        let kind = unsafe { (*ty).kind };
+        if kind != TYPE_KIND_OBJ && kind != TYPE_KIND_STRUCT {
+            return None;
+        }
+        let type_obj = unsafe { (*ty).data as *mut HlTypeObj };
+        if type_obj.is_null() {
+            return None;
+        }
+        let nfields = unsafe { (*type_obj).nfields.max(0) as usize };
+        for index in 0..nfields {
+            let field = unsafe { &*(*type_obj).fields.add(index) };
+            if field.hashed_name == field_hash
+                && read_utf16_ptr(field.name, 128).as_deref() == Some(expected_name)
+            {
+                return Some(field.t);
+            }
+        }
+        ty = unsafe { (*type_obj).super_type };
+    }
+    None
+}
+
+fn lookup_field_type_by_hash(mut ty: *mut HlType, field_hash: i32) -> Option<*mut HlType> {
+    while !ty.is_null() {
+        let kind = unsafe { (*ty).kind };
+        if kind != TYPE_KIND_OBJ && kind != TYPE_KIND_STRUCT {
+            return None;
+        }
+        let type_obj = unsafe { (*ty).data as *mut HlTypeObj };
+        if type_obj.is_null() {
+            return None;
+        }
+        let nfields = unsafe { (*type_obj).nfields.max(0) as usize };
+        for index in 0..nfields {
+            let field = unsafe { &*(*type_obj).fields.add(index) };
+            if field.hashed_name == field_hash {
+                return Some(field.t);
+            }
+        }
+        ty = unsafe { (*type_obj).super_type };
+    }
+    None
+}
+
+fn describe_field_names(mut ty: *mut HlType) -> String {
+    let mut names = Vec::new();
+    while !ty.is_null() {
+        let kind = unsafe { (*ty).kind };
+        if kind != TYPE_KIND_OBJ && kind != TYPE_KIND_STRUCT {
+            break;
+        }
+        let type_obj = unsafe { (*ty).data as *mut HlTypeObj };
+        if type_obj.is_null() {
+            break;
+        }
+        let nfields = unsafe { (*type_obj).nfields.max(0) as usize };
+        for index in 0..nfields {
+            let field = unsafe { &*(*type_obj).fields.add(index) };
+            let name = read_utf16_ptr(field.name, 128).unwrap_or_else(|| "<null>".to_string());
+            names.push(format!("{}#{:x}", name, field.hashed_name));
+        }
+        ty = unsafe { (*type_obj).super_type };
+    }
+    names.join(", ")
+}
+
+fn collect_regions() -> Vec<MemoryRegion> {
+    let mut regions = Vec::new();
+    let mut addr = 0usize;
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+
+    while unsafe {
+        VirtualQuery(
+            addr as *const c_void,
+            &mut mbi,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    } == size_of::<MEMORY_BASIC_INFORMATION>()
+    {
+        if mbi.RegionSize == 0 {
+            break;
+        }
+        let protect = mbi.Protect;
+        let readable = mbi.State == MEM_COMMIT
+            && (protect & PAGE_GUARD == 0)
+            && (protect & PAGE_NOACCESS == 0)
+            && matches!(
+                protect & 0xFF,
+                PAGE_READONLY
+                    | PAGE_READWRITE
+                    | PAGE_WRITECOPY
+                    | PAGE_EXECUTE_READ
+                    | PAGE_EXECUTE_READWRITE
+            );
+        let writable = mbi.State == MEM_COMMIT
+            && (protect & PAGE_GUARD == 0)
+            && (protect & PAGE_NOACCESS == 0)
+            && matches!(
+                protect & 0xFF,
+                PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE
+            );
+        regions.push(MemoryRegion {
+            base: mbi.BaseAddress as usize,
+            size: mbi.RegionSize,
+            readable,
+            writable,
+        });
+        addr = mbi.BaseAddress as usize + mbi.RegionSize;
+        if addr == 0 {
+            break;
+        }
+    }
+
+    regions
+}
+
+fn log_line(message: &str) {
+    let file = LOGGER.get_or_init(init_log_file);
+    if let Ok(mut file) = file.lock() {
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|dur| dur.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(file, "[{seconds}] {message}");
+    }
+}
+
+fn now_millis() -> isize {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|dur| dur.as_millis().min(isize::MAX as u128) as isize)
+        .unwrap_or(0)
+}
+
+fn init_log_file() -> Mutex<std::fs::File> {
+    let path = log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap_or_else(|_| {
+            let fallback = std::env::temp_dir().join("wartales_hideui.log");
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(fallback)
+                .expect("fallback log file")
+        });
+    Mutex::new(file)
+}
+
+fn log_path() -> PathBuf {
+    let instance = DLL_INSTANCE.load(Ordering::Relaxed) as HINSTANCE;
+    if instance.is_null() {
+        return std::env::temp_dir().join("wartales_hideui.log");
+    }
+
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetModuleFileNameW(instance, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 {
+        return std::env::temp_dir().join("wartales_hideui.log");
+    }
+
+    let dll_path = PathBuf::from(OsString::from_wide(&buf[..len]));
+    let base = tool_root_from_binary(&dll_path).unwrap_or_else(|| {
+        dll_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir)
+    });
+    base.join("logs").join("wartales_hideui.log")
+}
+
+fn tool_root_from_binary(path: &Path) -> Option<PathBuf> {
+    let release = path.parent()?;
+    let target = release.parent()?;
+    if !release
+        .file_name()?
+        .to_string_lossy()
+        .eq_ignore_ascii_case("release")
+    {
+        return None;
+    }
+    if !target
+        .file_name()?
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .starts_with("target")
+    {
+        return None;
+    }
+    target.parent().map(Path::to_path_buf)
+}
+
+fn resolve_hotkey_config() -> Result<wartales_hideui_config::HotkeyConfig, String> {
+    let instance = DLL_INSTANCE.load(Ordering::Relaxed) as HINSTANCE;
+    let binary_dir = binary_dir_from_module(instance)
+        .ok_or_else(|| "Could not resolve runtime DLL directory".to_string())?;
+    load_config(&binary_dir)
+}
+
+fn binary_dir_from_module(instance: HINSTANCE) -> Option<PathBuf> {
+    if instance.is_null() {
+        return None;
+    }
+
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetModuleFileNameW(instance, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 {
+        return None;
+    }
+
+    PathBuf::from(OsString::from_wide(&buf[..len]))
+        .parent()
+        .map(Path::to_path_buf)
+}
+
+fn wide_nul(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(iter::once(0)).collect()
+}
+
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}

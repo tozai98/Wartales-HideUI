@@ -1,0 +1,11 @@
+[package]
+name = "wartales-hideui-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+publish.workspace = true
+description = "Shared config loader for the Wartales-HideUI workspace"
+
+[dependencies]

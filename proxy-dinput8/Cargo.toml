@@ -1,0 +1,17 @@
+[package]
+name = "wartales-hideui-proxy-dinput8"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+publish.workspace = true
+description = "Drop-in dinput8 proxy bootstrap for Wartales-HideUI"
+
+[lib]
+name = "dinput8"
+crate-type = ["cdylib"]
+
+[dependencies]
+runtime_core = { package = "wartales-hideui-runtime", path = "../runtime" }
+windows-sys = { workspace = true }

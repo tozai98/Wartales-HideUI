@@ -1,0 +1,3 @@
+# Copy next to the built exe/dll and rename to hideui.toml if you want to
+# preconfigure the hotkey instead of letting the tool generate it on first run.
+hotkey = "F10"
