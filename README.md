@@ -5,6 +5,8 @@ Runtime UI hide/show toggle for Wartales.
 This project provides a single `dinput8.dll` drop-in for Wartales that adds an
 in-game hotkey to hide the normal UI.
 
+![HideUI in action](docs/hideui-demo.jpg)
+
 ## What It Does
 
 - hooks `Game.update` on the game thread
