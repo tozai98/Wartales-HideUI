@@ -17,9 +17,6 @@ in-game hotkey to hide the normal UI.
 - hides known Camp/Tavern leftovers and scene `Exit` button remnants
 - preserves normal interactable hover / `Left Alt` outlines while HideUI is active
 
-This is intended for local, offline single-player experimentation. It does not
-modify `hlboot.dat` or permanently patch the game files.
-
 ## Hotkey
 
 ```text
