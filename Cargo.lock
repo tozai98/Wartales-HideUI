@@ -19,11 +19,11 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "wartales-hideui-config"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "wartales-hideui-proxy-dinput8"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "wartales-hideui-runtime",
  "windows-sys",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "wartales-hideui-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "iced-x86",
  "wartales-hideui-config",

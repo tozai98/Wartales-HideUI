@@ -9,7 +9,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{copy_nonoverlapping, null, null_mut};
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -66,6 +66,8 @@ static LAYER_ELEMENT_SET_VISIBLE: AtomicIsize = AtomicIsize::new(0);
 static ORIGINAL_LAYER_ELEMENT_SET_VISIBLE: AtomicIsize = AtomicIsize::new(0);
 static ELEMENT_ON_OVER: AtomicIsize = AtomicIsize::new(0);
 static ORIGINAL_ELEMENT_ON_OVER: AtomicIsize = AtomicIsize::new(0);
+static ORIGINAL_CITY_WORLD_UPDATE: AtomicIsize = AtomicIsize::new(0);
+static CITY_WORLD_HIDDEN_OBJECT: AtomicUsize = AtomicUsize::new(0);
 static DETOUR_INSTALLED: AtomicBool = AtomicBool::new(false);
 static PENDING_TOGGLE: AtomicBool = AtomicBool::new(false);
 static UI_HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -187,7 +189,6 @@ type HlDynSetI = unsafe extern "C" fn(*mut VDynamic, i32, *mut HlType, i32);
 type GameUpdateFn = unsafe extern "system" fn(*mut VDynamic, f64);
 type ObjectSetVisibleFn = unsafe extern "system" fn(*mut VDynamic, i32) -> i32;
 type ElementOnOverFn = unsafe extern "system" fn(*mut VDynamic, i32);
-
 #[derive(Clone, Copy)]
 struct PrefState {
     no_ui: bool,
@@ -384,6 +385,9 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                                 "failed to install ent.p.Element.onOver detour: {err}"
                             ));
                         }
+                        if let Err(err) = ensure_city_world_update_detour(api) {
+                            log_line(&format!("failed to install CityWorld.update detour: {err}"));
+                        }
                         if PENDING_TOGGLE.swap(true, Ordering::Relaxed) {
                             log_line("hotkey ignored while toggle pending");
                             continue;
@@ -555,6 +559,28 @@ unsafe extern "system" fn element_on_over_detour(object: *mut VDynamic, hovered:
     }
 
     original(object, hovered);
+}
+
+unsafe extern "system" fn city_world_update_detour(object: *mut VDynamic, dt: f64) {
+    let original_addr = ORIGINAL_CITY_WORLD_UPDATE.load(Ordering::Relaxed);
+    if original_addr == 0 {
+        return;
+    }
+    if REQUESTED_HIDDEN.load(Ordering::Relaxed) {
+        let object_addr = object as usize;
+        if CITY_WORLD_HIDDEN_OBJECT.load(Ordering::Relaxed) != object_addr {
+            if let Ok(api) = resolve_hashlink() {
+                if let Ok(set_visible) = resolve_object_set_visible(api) {
+                    set_visible(object, 0);
+                    CITY_WORLD_HIDDEN_OBJECT.store(object_addr, Ordering::Relaxed);
+                }
+            }
+        }
+        return;
+    }
+    CITY_WORLD_HIDDEN_OBJECT.store(0, Ordering::Relaxed);
+    let original: GameUpdateFn = std::mem::transmute(original_addr);
+    original(object, dt);
 }
 
 fn apply_pref_hidden_state(game: *mut VDynamic, hidden: bool) -> Result<PrefState, String> {
@@ -841,6 +867,22 @@ fn ensure_element_on_over_detour(api: &HashLinkApi) -> Result<(), String> {
     ));
     let trampoline = install_detour(target, element_on_over_detour as *const c_void)?;
     ORIGINAL_ELEMENT_ON_OVER.store(trampoline as isize, Ordering::Relaxed);
+    Ok(())
+}
+
+fn ensure_city_world_update_detour(api: &HashLinkApi) -> Result<(), String> {
+    if ORIGINAL_CITY_WORLD_UPDATE.load(Ordering::Relaxed) != 0 {
+        return Ok(());
+    }
+    let runtime = find_runtime_context(api)?;
+    let site = find_method_site_from_metadata(&runtime, "ui.win.CityWorld", "update")
+        .ok_or_else(|| "could not locate ui.win.CityWorld.update".to_string())?;
+    log_line(&format!(
+        "installing CityWorld.update detour at {:p}",
+        site.start as *const u8
+    ));
+    let trampoline = install_detour(site.start, city_world_update_detour as *const c_void)?;
+    ORIGINAL_CITY_WORLD_UPDATE.store(trampoline as isize, Ordering::Relaxed);
     Ok(())
 }
 
