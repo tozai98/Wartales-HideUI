@@ -34,7 +34,9 @@ use windows_sys::Win32::System::Threading::{
     CreateThread, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenThread,
     ResumeThread, SuspendThread, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, TranslateMessage, MSG, WM_HOTKEY,
 };
@@ -42,6 +44,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const HOTKEY_ID: i32 = 0x5754;
 const MOD_NOREPEAT_FLAGS: u32 = 0x4000;
 const HOTKEY_DEBOUNCE_MS: isize = 250;
+const VK_NUMPAD0: i32 = 0x60;
+const VK_NUMPAD1: i32 = 0x61;
+const VK_NUMPAD2: i32 = 0x62;
+const VK_NUMPAD3: i32 = 0x63;
+const VK_NUMPAD4: i32 = 0x64;
+const VK_NUMPAD6: i32 = 0x66;
+const VK_NUMPAD7: i32 = 0x67;
+const VK_NUMPAD8: i32 = 0x68;
+const VK_NUMPAD9: i32 = 0x69;
+const VK_NUMPAD_ADD: i32 = 0x6B;
+const VK_NUMPAD_SUBTRACT: i32 = 0x6D;
+const VK_F2: i32 = 0x71;
 const TYPE_KIND_OBJ: i32 = 11;
 const TYPE_KIND_STRUCT: i32 = 21;
 const PATCH_JUMP_SIZE: usize = 12;
@@ -67,7 +81,9 @@ static ORIGINAL_LAYER_ELEMENT_SET_VISIBLE: AtomicIsize = AtomicIsize::new(0);
 static ELEMENT_ON_OVER: AtomicIsize = AtomicIsize::new(0);
 static ORIGINAL_ELEMENT_ON_OVER: AtomicIsize = AtomicIsize::new(0);
 static ORIGINAL_CITY_WORLD_UPDATE: AtomicIsize = AtomicIsize::new(0);
+static ORIGINAL_FIEF_CITY_WORLD_UPDATE: AtomicIsize = AtomicIsize::new(0);
 static CITY_WORLD_HIDDEN_OBJECT: AtomicUsize = AtomicUsize::new(0);
+static FIEF_CITY_WORLD_HIDDEN_OBJECT: AtomicUsize = AtomicUsize::new(0);
 static DETOUR_INSTALLED: AtomicBool = AtomicBool::new(false);
 static PENDING_TOGGLE: AtomicBool = AtomicBool::new(false);
 static UI_HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -81,6 +97,8 @@ static PREV_NO_HUDS: AtomicBool = AtomicBool::new(false);
 static PREV_NO_UNIT_HUDS: AtomicBool = AtomicBool::new(false);
 static PREFS_OBJECT_PTR: AtomicIsize = AtomicIsize::new(0);
 static PREF_BOOL_TYPE_PTR: AtomicIsize = AtomicIsize::new(0);
+static FREECAM_FOLLOW_SNAPSHOT_VALID: AtomicBool = AtomicBool::new(false);
+static PREV_FOLLOW_PLAYER: AtomicBool = AtomicBool::new(false);
 static HIDDEN_TARGET_CACHE: OnceLock<Mutex<Vec<CachedTarget>>> = OnceLock::new();
 static DIALOG_TARGET_CACHE: OnceLock<Mutex<Vec<CachedTarget>>> = OnceLock::new();
 
@@ -185,7 +203,9 @@ struct HlSetup {
 type HlHashUtf8 = unsafe extern "C" fn(*const c_char) -> i32;
 type HlDynGetI = unsafe extern "C" fn(*mut VDynamic, i32, *mut HlType) -> i32;
 type HlDynGetP = unsafe extern "C" fn(*mut VDynamic, i32, *mut HlType) -> *mut c_void;
+type HlDynGetD = unsafe extern "C" fn(*mut VDynamic, i32) -> f64;
 type HlDynSetI = unsafe extern "C" fn(*mut VDynamic, i32, *mut HlType, i32);
+type HlDynSetD = unsafe extern "C" fn(*mut VDynamic, i32, f64);
 type GameUpdateFn = unsafe extern "system" fn(*mut VDynamic, f64);
 type ObjectSetVisibleFn = unsafe extern "system" fn(*mut VDynamic, i32) -> i32;
 type ElementOnOverFn = unsafe extern "system" fn(*mut VDynamic, i32);
@@ -206,15 +226,19 @@ struct HashLinkApi {
     hash_utf8: HlHashUtf8,
     dyn_geti: HlDynGetI,
     dyn_getp: HlDynGetP,
+    dyn_getd: HlDynGetD,
     dyn_seti: HlDynSetI,
+    dyn_setd: HlDynSetD,
     setup: usize,
 }
 
 #[derive(Clone, Copy, Default)]
 struct Hashes {
     global_ui: i32,
+    world: i32,
     mode: i32,
     prefs: i32,
+    follow_player: i32,
     root: i32,
     parent: i32,
     current_window: i32,
@@ -243,6 +267,12 @@ struct Hashes {
     assignment_counter: i32,
     assignment_job: i32,
     assigned_portrait: i32,
+    camera_travelling: i32,
+    dx: i32,
+    dy: i32,
+    zoom_travelling_speed: i32,
+    pitch_travelling_speed: i32,
+    rotation_travelling_speed: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -347,7 +377,6 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
         return 0;
     }
     log_line(&format!("registered hotkey {}", hotkey.key_name));
-
     match resolve_hashlink() {
         Ok(api) => {
             let _ = hashes(api);
@@ -387,6 +416,11 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                         }
                         if let Err(err) = ensure_city_world_update_detour(api) {
                             log_line(&format!("failed to install CityWorld.update detour: {err}"));
+                        }
+                        if let Err(err) = ensure_fief_city_world_update_detour(api) {
+                            log_line(&format!(
+                                "failed to install FiefCityWorld.update detour: {err}"
+                            ));
                         }
                         if PENDING_TOGGLE.swap(true, Ordering::Relaxed) {
                             log_line("hotkey ignored while toggle pending");
@@ -436,6 +470,9 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
     }
     if !desired_hidden && was_hidden {
         log_line("entering restore branch");
+        if let Err(err) = restore_freecam_follow_state(game) {
+            log_line(&format!("freecam follow restore skipped: {err}"));
+        }
         match restore_pref_state(game) {
             Ok(pref_state) => {
                 log_line(&format!(
@@ -467,6 +504,9 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
 
     let keep_hidden = hidden_active();
     let desired_hidden = REQUESTED_HIDDEN.load(Ordering::Relaxed);
+    if desired_hidden || keep_hidden {
+        apply_admin_camera_keys_without_admin(game);
+    }
     if !desired_hidden && !keep_hidden {
         clear_hidden_targets();
         return;
@@ -583,9 +623,173 @@ unsafe extern "system" fn city_world_update_detour(object: *mut VDynamic, dt: f6
     original(object, dt);
 }
 
+unsafe extern "system" fn fief_city_world_update_detour(object: *mut VDynamic, dt: f64) {
+    let original_addr = ORIGINAL_FIEF_CITY_WORLD_UPDATE.load(Ordering::Relaxed);
+    if original_addr == 0 {
+        return;
+    }
+    if REQUESTED_HIDDEN.load(Ordering::Relaxed) {
+        let object_addr = object as usize;
+        if FIEF_CITY_WORLD_HIDDEN_OBJECT.load(Ordering::Relaxed) != object_addr {
+            if let Ok(api) = resolve_hashlink() {
+                if let Ok(set_visible) = resolve_object_set_visible(api) {
+                    set_visible(object, 0);
+                    FIEF_CITY_WORLD_HIDDEN_OBJECT.store(object_addr, Ordering::Relaxed);
+                }
+            }
+        }
+        return;
+    }
+    FIEF_CITY_WORLD_HIDDEN_OBJECT.store(0, Ordering::Relaxed);
+    let original: GameUpdateFn = std::mem::transmute(original_addr);
+    original(object, dt);
+}
+
 fn apply_pref_hidden_state(game: *mut VDynamic, hidden: bool) -> Result<PrefState, String> {
     let api = resolve_hashlink()?;
     set_ui_prefs(api, game, hidden)
+}
+
+fn apply_admin_camera_keys_without_admin(game: *mut VDynamic) {
+    let Ok(api) = resolve_hashlink() else {
+        return;
+    };
+    let hashes = hashes(api);
+    let Some(world) = resolve_world_object(api, game, hashes) else {
+        return;
+    };
+    let Some(camera_travelling) =
+        dyn_get_object_loose(api, world, hashes.camera_travelling, "cameraTravelling")
+    else {
+        return;
+    };
+
+    if key_pressed(VK_F2) {
+        if let Err(err) = toggle_follow_player_for_freecam(api, game, hashes) {
+            log_line(&format!("freecam follow toggle skipped: {err}"));
+        }
+    }
+    add_number_field_if_pressed(api, world, hashes.pitch_travelling_speed, VK_NUMPAD7, -0.2);
+    add_number_field_if_pressed(api, world, hashes.pitch_travelling_speed, VK_NUMPAD9, 0.2);
+    add_number_field_if_pressed(
+        api,
+        world,
+        hashes.rotation_travelling_speed,
+        VK_NUMPAD1,
+        0.1,
+    );
+    add_number_field_if_pressed(
+        api,
+        world,
+        hashes.rotation_travelling_speed,
+        VK_NUMPAD3,
+        -0.1,
+    );
+    add_number_field_if_pressed(api, world, hashes.zoom_travelling_speed, VK_NUMPAD_ADD, 0.1);
+    add_number_field_if_pressed(
+        api,
+        world,
+        hashes.zoom_travelling_speed,
+        VK_NUMPAD_SUBTRACT,
+        -0.1,
+    );
+    add_number_field_if_pressed(api, camera_travelling, hashes.dx, VK_NUMPAD4, -1.0);
+    add_number_field_if_pressed(api, camera_travelling, hashes.dx, VK_NUMPAD6, 1.0);
+    add_number_field_if_pressed(api, camera_travelling, hashes.dy, VK_NUMPAD8, -1.0);
+    add_number_field_if_pressed(api, camera_travelling, hashes.dy, VK_NUMPAD2, 1.0);
+
+    if key_pressed(VK_NUMPAD0) {
+        reset_admin_camera_travel(api, hashes, world, camera_travelling);
+    }
+}
+
+fn toggle_follow_player_for_freecam(
+    api: &HashLinkApi,
+    game: *mut VDynamic,
+    hashes: Hashes,
+) -> Result<(), String> {
+    let runtime = find_runtime_context(api)?;
+    let prefs = resolve_prefs_object(api, &runtime, hashes)
+        .ok_or_else(|| "could not resolve static PREFS object".to_string())?;
+    let bool_type = resolve_pref_bool_type(api, game, prefs, hashes.follow_player, "followPlayer")
+        .ok_or_else(|| "$Game.PREFS.followPlayer field missing".to_string())?;
+    let current = read_pref_bool(api, prefs, hashes.follow_player, bool_type);
+    if !FREECAM_FOLLOW_SNAPSHOT_VALID.swap(true, Ordering::Relaxed) {
+        PREV_FOLLOW_PLAYER.store(current, Ordering::Relaxed);
+    }
+    write_pref_bool(api, prefs, hashes.follow_player, bool_type, !current);
+    log_line(&format!("freecam followPlayer={}", !current));
+    Ok(())
+}
+
+fn restore_freecam_follow_state(game: *mut VDynamic) -> Result<(), String> {
+    if !FREECAM_FOLLOW_SNAPSHOT_VALID.swap(false, Ordering::Relaxed) {
+        return Ok(());
+    }
+    let api = resolve_hashlink()?;
+    let runtime = find_runtime_context(api)?;
+    let hashes = hashes(api);
+    let prefs = resolve_prefs_object(api, &runtime, hashes)
+        .ok_or_else(|| "could not resolve static PREFS object".to_string())?;
+    let bool_type = resolve_pref_bool_type(api, game, prefs, hashes.follow_player, "followPlayer")
+        .ok_or_else(|| "$Game.PREFS.followPlayer field missing".to_string())?;
+    write_pref_bool(
+        api,
+        prefs,
+        hashes.follow_player,
+        bool_type,
+        PREV_FOLLOW_PLAYER.load(Ordering::Relaxed),
+    );
+    Ok(())
+}
+
+fn resolve_world_object(
+    api: &HashLinkApi,
+    game: *mut VDynamic,
+    hashes: Hashes,
+) -> Option<*mut VDynamic> {
+    if game.is_null() {
+        return None;
+    }
+    dyn_get_object(api, game, hashes.world, "world")
+        .or_else(|| dyn_get_object(api, game, hashes.mode, "mode"))
+}
+
+fn add_number_field_if_pressed(
+    api: &HashLinkApi,
+    object: *mut VDynamic,
+    field_hash: i32,
+    virtual_key: i32,
+    delta: f64,
+) {
+    if !key_pressed(virtual_key) {
+        return;
+    }
+    let value = unsafe { (api.dyn_getd)(object, field_hash) };
+    write_number_field(api, object, field_hash, value + delta);
+}
+
+fn reset_admin_camera_travel(
+    api: &HashLinkApi,
+    hashes: Hashes,
+    world: *mut VDynamic,
+    camera_travelling: *mut VDynamic,
+) {
+    write_number_field(api, world, hashes.zoom_travelling_speed, 0.0);
+    write_number_field(api, world, hashes.pitch_travelling_speed, 0.0);
+    write_number_field(api, world, hashes.rotation_travelling_speed, 0.0);
+    write_number_field(api, camera_travelling, hashes.dx, 0.0);
+    write_number_field(api, camera_travelling, hashes.dy, 0.0);
+}
+
+fn write_number_field(api: &HashLinkApi, object: *mut VDynamic, field_hash: i32, value: f64) {
+    unsafe {
+        (api.dyn_setd)(object, field_hash, value);
+    }
+}
+
+fn key_pressed(virtual_key: i32) -> bool {
+    unsafe { (GetAsyncKeyState(virtual_key) as u16 & 0x0001) != 0 }
 }
 
 fn apply_tavern_hidden_cleanup(game: *mut VDynamic, log_targets: bool) -> Result<usize, String> {
@@ -883,6 +1087,22 @@ fn ensure_city_world_update_detour(api: &HashLinkApi) -> Result<(), String> {
     ));
     let trampoline = install_detour(site.start, city_world_update_detour as *const c_void)?;
     ORIGINAL_CITY_WORLD_UPDATE.store(trampoline as isize, Ordering::Relaxed);
+    Ok(())
+}
+
+fn ensure_fief_city_world_update_detour(api: &HashLinkApi) -> Result<(), String> {
+    if ORIGINAL_FIEF_CITY_WORLD_UPDATE.load(Ordering::Relaxed) != 0 {
+        return Ok(());
+    }
+    let runtime = find_runtime_context(api)?;
+    let site = find_method_site_from_metadata(&runtime, "ui.win.fief.FiefCityWorld", "update")
+        .ok_or_else(|| "could not locate ui.win.fief.FiefCityWorld.update".to_string())?;
+    log_line(&format!(
+        "installing FiefCityWorld.update detour at {:p}",
+        site.start as *const u8
+    ));
+    let trampoline = install_detour(site.start, fief_city_world_update_detour as *const c_void)?;
+    ORIGINAL_FIEF_CITY_WORLD_UPDATE.store(trampoline as isize, Ordering::Relaxed);
     Ok(())
 }
 
@@ -1540,7 +1760,9 @@ fn resolve_hashlink() -> Result<&'static HashLinkApi, String> {
             hash_utf8: load_export(module, b"hl_hash_utf8\0")?,
             dyn_geti: load_export(module, b"hl_dyn_geti\0")?,
             dyn_getp: load_export(module, b"hl_dyn_getp\0")?,
+            dyn_getd: load_export(module, b"hl_dyn_getd\0")?,
             dyn_seti: load_export(module, b"hl_dyn_seti\0")?,
+            dyn_setd: load_export(module, b"hl_dyn_setd\0")?,
             setup: setup as usize,
         }
     };
@@ -1574,8 +1796,10 @@ fn resolve_symbol_string(api: &HashLinkApi, addr: *mut c_void) -> Option<String>
 fn hashes(api: &HashLinkApi) -> Hashes {
     *HASHES.get_or_init(|| Hashes {
         global_ui: hash(api, "globalUI"),
+        world: hash(api, "world"),
         mode: hash(api, "mode"),
         prefs: hash(api, "PREFS"),
+        follow_player: hash(api, "followPlayer"),
         root: hash(api, "root"),
         parent: hash(api, "parent"),
         current_window: hash(api, "currentWindow"),
@@ -1604,6 +1828,12 @@ fn hashes(api: &HashLinkApi) -> Hashes {
         assignment_counter: hash(api, "assignmentCounter"),
         assignment_job: hash(api, "assignmentJob"),
         assigned_portrait: hash(api, "assignedPortrait"),
+        camera_travelling: hash(api, "cameraTravelling"),
+        dx: hash(api, "dx"),
+        dy: hash(api, "dy"),
+        zoom_travelling_speed: hash(api, "zoomTravellingSpeed"),
+        pitch_travelling_speed: hash(api, "pitchTravellingSpeed"),
+        rotation_travelling_speed: hash(api, "rotationTravellingSpeed"),
     })
 }
 
