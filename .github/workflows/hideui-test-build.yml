@@ -1,7 +1,9 @@
-name: HideUI test build
+name: HideUI Windows release package
 on:
   push:
-    branches: [hideui-camera-menu-test]
+    branches: [main]
+    paths:
+      - '.github/workflows/hideui-test-build.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,8 +16,48 @@ jobs:
         run: rustup toolchain install stable --profile minimal
       - name: Build Windows DLL
         run: cargo +stable build --release --locked -p wartales-hideui-proxy-dinput8
+      - name: Package DLL, instructions and license
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package | Out-Null
+          Copy-Item target/release/dinput8.dll, Installation_DE.txt, Installation_EN.txt, LICENSE -Destination package
+          Compress-Archive -Path package/* -DestinationPath Wartales-HideUI-Extended-v0.2.0-extended.1.zip -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: Wartales-HideUI-experimental
-          path: target/release/dinput8.dll
+          name: Wartales-HideUI-Extended-v0.2.0-extended.1
+          path: Wartales-HideUI-Extended-v0.2.0-extended.1.zip
           if-no-files-found: error
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Wartales-HideUI-Extended-v0.2.0-extended.1
+      - name: Publish fork release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: pwsh
+        run: |
+          $tag = 'v0.2.0-extended.1'
+          gh release view $tag --repo $env:GH_REPO 2>$null
+          if ($LASTEXITCODE -eq 0) { Write-Host "Release already exists; leaving it unchanged."; exit 0 }
+          $notes = @'
+          First extended release of the unofficial tozai98 fork.
+
+          - F10: hide/show the main menu UI as well as in-game UI.
+          - Numpad 5: restore the captured camera perspective.
+          - Numpad 7/9: improved tilt speed and direction changes.
+          - Numpad 0: stop travel without resetting the camera.
+
+          Download the ZIP, close Wartales, back up your previous dinput8.dll and copy the new DLL into the game directory. German and English installation guides and the MIT license are included. No Rust installation needed.
+
+          Original mod and copyright: toastr85 — https://github.com/toastr85/Wartales-HideUI
+          The extended functions were tested by the fork maintainer; compatibility with other game versions is not guaranteed.
+          '@
+          gh release create $tag Wartales-HideUI-Extended-v0.2.0-extended.1.zip --repo $env:GH_REPO --target $env:GITHUB_SHA --title 'Wartales-HideUI Extended — v0.2.0-extended.1' --notes $notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
