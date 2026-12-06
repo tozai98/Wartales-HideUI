@@ -779,6 +779,51 @@ fn held_axis(positive: i32, negative: i32) -> f64 {
     }
 }
 
+// world.World.updateCamera uses speed * 0.1 * dt for both angular
+// axes and direct units * dt for translation. Keep the approved pitch
+// speed as the reference for the other controls.
+const CAMERA_ANGULAR_TRAVEL_SPEED: f64 = 1.2;
+const CAMERA_ANGULAR_RATE: f64 = CAMERA_ANGULAR_TRAVEL_SPEED * 0.1;
+
+fn camera_translation_rate(api: &HashLinkApi, world: *mut VDynamic) -> f64 {
+    let Some((_, pos, target, _)) = height_camera_vectors(api, world) else {
+        return 4.0;
+    };
+    let mut distance_squared = 0.0;
+    for name in ["x", "y", "z"] {
+        let key = hash(api, name);
+        for vector in [pos, target] {
+            let Some(ty) = lookup_field_type(unsafe { (*vector).t }, key, name) else {
+                return 4.0;
+            };
+            if unsafe { (*ty).kind } != 6 { return 4.0; }
+        }
+        let delta = unsafe { (api.dyn_getd)(pos, key) - (api.dyn_getd)(target, key) };
+        distance_squared += delta * delta;
+    }
+    let distance = distance_squared.sqrt();
+    if !distance.is_finite() || distance < 0.001 { return 4.0; }
+    // A movement through 0.12 times the current orbit radius per
+    // second approximates the reference angular motion.
+    (distance * CAMERA_ANGULAR_RATE).clamp(0.5, 40.0)
+}
+
+fn camera_zoom_travel_rate(api: &HashLinkApi, world: *mut VDynamic) -> f64 {
+    // The game computes orbit scale as 1 - 0.5 * (effectiveZoom + adminZoom).
+    // Aim for the same fractional change in distance as the angular rate.
+    let mouse = unsafe { (api.dyn_getd)(world, hash(api, "mouseZoom")) };
+    let admin = unsafe { (api.dyn_getd)(world, hash(api, "adminZoom")) };
+    let angle_zoom = pitch_angle_object(api, world)
+        .map(|angle| unsafe { (api.dyn_getd)(angle, hash(api, "zoom")) })
+        .unwrap_or(0.0);
+    if !mouse.is_finite() || !admin.is_finite() || !angle_zoom.is_finite() {
+        return CAMERA_ANGULAR_TRAVEL_SPEED;
+    }
+    let effective = if angle_zoom == 0.0 { mouse } else { mouse.max(angle_zoom) };
+    let scale = (1.0 - 0.5 * (effective + admin)).clamp(0.15, 2.0);
+    (CAMERA_ANGULAR_RATE * 20.0 * scale).clamp(0.36, 4.8)
+}
+
 fn apply_held_camera_travel(game: *mut VDynamic) {
     let Ok(api) = resolve_hashlink() else { return; };
     let h = hashes(api);
@@ -791,17 +836,22 @@ fn apply_held_camera_travel(game: *mut VDynamic) {
         return;
     }
 
-    let pitch = held_axis(VK_NUMPAD9, VK_NUMPAD7) * 1.2;
+    let pitch = held_axis(VK_NUMPAD9, VK_NUMPAD7) * CAMERA_ANGULAR_TRAVEL_SPEED;
     if pitch != 0.0 && ORIGINAL_PITCH_INPUT.load(Ordering::Acquire) != 0 {
         if PITCH_OVERRIDE_WORLD.with(|state| state.replace(world as usize)) != world as usize {
             PITCH_LIMIT_REPORTED.with(|state| state.set(false));
         }
     }
     write_number_field(api, world, h.pitch_travelling_speed, pitch);
-    write_number_field(api, world, h.rotation_travelling_speed, held_axis(VK_NUMPAD1, VK_NUMPAD3) * 0.6);
-    write_number_field(api, world, h.zoom_travelling_speed, held_axis(VK_NUMPAD_ADD, VK_NUMPAD_SUBTRACT) * 0.6);
-    write_number_field(api, travel, h.dx, held_axis(VK_NUMPAD6, VK_NUMPAD4) * 4.0);
-    write_number_field(api, travel, h.dy, held_axis(VK_NUMPAD2, VK_NUMPAD8) * 4.0);
+    write_number_field(api, world, h.rotation_travelling_speed, held_axis(VK_NUMPAD1, VK_NUMPAD3) * CAMERA_ANGULAR_TRAVEL_SPEED);
+    let zoom = held_axis(VK_NUMPAD_ADD, VK_NUMPAD_SUBTRACT);
+    write_number_field(api, world, h.zoom_travelling_speed, if zoom == 0.0 { 0.0 } else { zoom * camera_zoom_travel_rate(api, world) });
+    let x = held_axis(VK_NUMPAD6, VK_NUMPAD4);
+    let y = held_axis(VK_NUMPAD2, VK_NUMPAD8);
+    let rate = if x == 0.0 && y == 0.0 { 0.0 } else { camera_translation_rate(api, world) };
+    let diagonal = if x != 0.0 && y != 0.0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
+    write_number_field(api, travel, h.dx, x * rate * diagonal);
+    write_number_field(api, travel, h.dy, y * rate * diagonal);
 }
 
 fn stop_held_camera_travel(game: *mut VDynamic) {
@@ -2798,7 +2848,6 @@ fn stop_extended_pitch_on_exit(game: *mut VDynamic) {
 // Both camera vectors are shifted by the same Z offset after the normal
 // world camera update. Remove our last offset before the next game update
 // to avoid feeding it back into the game's smoothing and terrain calculations.
-const CAMERA_HEIGHT_RATE: f64 = 20.0;
 const CAMERA_HEIGHT_LIMIT: f64 = 100.0;
 static ORIGINAL_HEIGHT_UPDATE: AtomicIsize = AtomicIsize::new(0);
 static HEIGHT_MATRIX_UPDATE: AtomicIsize = AtomicIsize::new(0);
@@ -2910,7 +2959,7 @@ unsafe extern "system" fn camera_height_detour(world: *mut VDynamic, dt: f64) {
     let down = !stop && key_held(VK_PAGE_DOWN);
     if up != down && dt.is_finite() && dt > 0.0 {
         let direction = if up { 1.0 } else { -1.0 };
-        state.offset = (state.offset + direction * CAMERA_HEIGHT_RATE * dt.min(0.1))
+        state.offset = (state.offset + direction * camera_translation_rate(api, world) * dt.min(0.1))
             .clamp(-CAMERA_HEIGHT_LIMIT, CAMERA_HEIGHT_LIMIT);
     }
     if state.offset != 0.0 {
