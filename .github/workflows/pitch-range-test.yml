@@ -1,7 +1,7 @@
-name: HideUI extended pitch test
+name: HideUI camera height test
 on:
   push:
-    branches: [pitch-range-test]
+    branches: [camera-height-test]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,6 +14,6 @@ jobs:
       - run: cargo +stable build --release --locked -p wartales-hideui-proxy-dinput8
       - uses: actions/upload-artifact@v4
         with:
-          name: Wartales-HideUI-Pitch-Test
+          name: Wartales-HideUI-Height-Test
           path: target/release/dinput8.dll
           if-no-files-found: error
