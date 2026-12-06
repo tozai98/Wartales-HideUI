@@ -54,6 +54,8 @@ const VK_NUMPAD6: i32 = 0x66;
 const VK_NUMPAD7: i32 = 0x67;
 const VK_NUMPAD8: i32 = 0x68;
 const VK_NUMPAD9: i32 = 0x69;
+const VK_NUMPAD_MULTIPLY: i32 = 0x6A;
+const VK_NUMPAD_DIVIDE: i32 = 0x6F;
 const VK_NUMPAD_ADD: i32 = 0x6B;
 const VK_NUMPAD_SUBTRACT: i32 = 0x6D;
 const VK_F2: i32 = 0x71;
@@ -429,6 +431,9 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                         if let Err(err) = ensure_pitch_input_detour(api) {
                             log_line(&format!("extended pitch hook failed: {err}"));
                         }
+                        if let Err(err) = ensure_camera_height_detour(api) {
+                            log_line(&format!("camera height hook failed: {err}"));
+                        }
                         if PENDING_TOGGLE.load(Ordering::Acquire) {
                             log_line("hotkey ignored while toggle pending");
                             continue;
@@ -478,6 +483,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         ));
     }
     if !desired_hidden && was_hidden {
+        reset_camera_height(game);
         stop_extended_pitch_on_exit(game);
         clear_camera_reset_snapshot();
         log_line("entering restore branch");
@@ -679,6 +685,7 @@ fn apply_admin_camera_keys_without_admin(game: *mut VDynamic) {
     if type_inherits_named(unsafe { (*world).t }, "world.World") {
         capture_camera_reset_snapshot(api, game, world);
         if key_pressed(VK_NUMPAD5) {
+            reset_camera_height(game);
             PITCH_OVERRIDE_WORLD.with(|state| state.set(0));
             reset_admin_camera_travel(api, hashes, world, camera_travelling);
             restore_camera_reset_snapshot(api, game, world);
@@ -2789,4 +2796,141 @@ fn stop_extended_pitch_on_exit(game: *mut VDynamic) {
     if world as usize == address {
         write_number_field(api, world, h.pitch_travelling_speed, 0.0);
     }
+}
+
+
+// Vertical translation in world coordinates, independent of pitch and zoom.
+// Both camera vectors are shifted by the same Z offset after the normal
+// world camera update. Remove our last offset before the next game update
+// to avoid feeding it back into the game's smoothing and terrain calculations.
+const CAMERA_HEIGHT_RATE: f64 = 20.0;
+const CAMERA_HEIGHT_LIMIT: f64 = 100.0;
+static ORIGINAL_HEIGHT_UPDATE: AtomicIsize = AtomicIsize::new(0);
+static HEIGHT_MATRIX_UPDATE: AtomicIsize = AtomicIsize::new(0);
+type CameraMatrixUpdateFn = unsafe extern "system" fn(*mut VDynamic);
+#[derive(Clone, Copy, Default)]
+struct HeightState {
+    world: usize,
+    offset: f64,
+    applied: Option<HeightApplied>,
+}
+#[derive(Clone, Copy)]
+struct HeightApplied {
+    pos: usize,
+    target: usize,
+    base_pos: f64,
+    base_target: f64,
+    offset: f64,
+}
+thread_local! {
+    static CAMERA_HEIGHT_STATE: Cell<HeightState> = Cell::new(HeightState::default());
+}
+fn ensure_camera_height_detour(api: &HashLinkApi) -> Result<(), String> {
+    if ORIGINAL_HEIGHT_UPDATE.load(Ordering::Acquire) != 0 { return Ok(()); }
+    let runtime = find_runtime_context(api)?;
+    let site = find_method_site_from_metadata(&runtime, "world.World", "updateCamera")
+        .ok_or_else(|| "could not locate world.World.updateCamera".to_string())?;
+    let matrix = find_method_site_from_metadata(&runtime, "h3d.Camera", "update")
+        .ok_or_else(|| "could not locate h3d.Camera.update".to_string())?;
+    HEIGHT_MATRIX_UPDATE.store(matrix.start as isize, Ordering::Release);
+    let trampoline = install_detour(site.start, camera_height_detour as *const c_void)?;
+    ORIGINAL_HEIGHT_UPDATE.store(trampoline as isize, Ordering::Release);
+    log_line("installed World.updateCamera vertical translation detour");
+    Ok(())
+}
+fn height_camera_vectors(api: &HashLinkApi, world: *mut VDynamic) -> Option<(*mut VDynamic, *mut VDynamic, *mut VDynamic, i32)> {
+    if world.is_null() || !type_inherits_named(unsafe { (*world).t }, "world.World") {
+        return None;
+    }
+    let scene = dyn_get_object(api, world, hash(api, "s3d"), "s3d")?;
+    let camera = dyn_get_object(api, scene, hash(api, "camera"), "camera")?;
+    if !type_inherits_named(unsafe { (*camera).t }, "h3d.Camera") { return None; }
+    let pos = dyn_get_object(api, camera, hash(api, "pos"), "pos")?;
+    let target = dyn_get_object(api, camera, hash(api, "target"), "target")?;
+    if pos == target { return None; }
+    let key = hash(api, "z");
+    for vector in [pos, target] {
+        let t = lookup_field_type(unsafe { (*vector).t }, key, "z")?;
+        if unsafe { (*t).kind } != 6 { return None; }
+    }
+    Some((camera, pos, target, key))
+}
+fn refresh_height_camera(camera: *mut VDynamic) {
+    let addr = HEIGHT_MATRIX_UPDATE.load(Ordering::Acquire);
+    if addr != 0 {
+        let update: CameraMatrixUpdateFn = unsafe { std::mem::transmute(addr) };
+        unsafe { update(camera); }
+    }
+}
+fn undo_height_offset(api: &HashLinkApi, world: *mut VDynamic, applied: HeightApplied) {
+    let Some((camera, pos, target, key)) = height_camera_vectors(api, world) else { return; };
+    if pos as usize != applied.pos || target as usize != applied.target { return; }
+    let p = unsafe { (api.dyn_getd)(pos, key) };
+    let t = unsafe { (api.dyn_getd)(target, key) };
+    // Only undo values which still match what we wrote. Never dereference a
+    // stored address or overwrite a camera vector changed by another mode.
+    let mut changed = false;
+    if (p - (applied.base_pos + applied.offset)).abs() < 0.00001 {
+        write_number_field(api, pos, key, applied.base_pos);
+        changed = true;
+    }
+    if (t - (applied.base_target + applied.offset)).abs() < 0.00001 {
+        write_number_field(api, target, key, applied.base_target);
+        changed = true;
+    }
+    if changed { refresh_height_camera(camera); }
+}
+fn reset_camera_height(game: *mut VDynamic) {
+    let state = CAMERA_HEIGHT_STATE.with(|slot| slot.replace(HeightState::default()));
+    let Some(applied) = state.applied else { return; };
+    let Ok(api) = resolve_hashlink() else { return; };
+    let Some(world) = resolve_world_object(api, game, hashes(api)) else { return; };
+    if world as usize == state.world {
+        undo_height_offset(api, world, applied);
+        log_line("vertical camera offset reset");
+    }
+}
+unsafe extern "system" fn camera_height_detour(world: *mut VDynamic, dt: f64) {
+    let addr = ORIGINAL_HEIGHT_UPDATE.load(Ordering::Acquire);
+    if addr == 0 { return; }
+    let original: GameUpdateFn = unsafe { std::mem::transmute(addr) };
+    let mut state = CAMERA_HEIGHT_STATE.with(|slot| slot.replace(HeightState::default()));
+    if state.world != world as usize {
+        state = HeightState { world: world as usize, ..HeightState::default() };
+    }
+    let Ok(api) = resolve_hashlink() else {
+        CAMERA_HEIGHT_STATE.with(|slot| slot.set(state));
+        unsafe { original(world, dt); }
+        return;
+    };
+    if let Some(applied) = state.applied.take() {
+        undo_height_offset(api, world, applied);
+    }
+    unsafe { original(world, dt); }
+    if !hidden_active() || !REQUESTED_HIDDEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let up = unsafe { (GetAsyncKeyState(VK_NUMPAD_DIVIDE) as u16 & 0x8000) != 0 };
+    let down = unsafe { (GetAsyncKeyState(VK_NUMPAD_MULTIPLY) as u16 & 0x8000) != 0 };
+    if up != down && dt.is_finite() && dt > 0.0 {
+        let direction = if up { 1.0 } else { -1.0 };
+        state.offset = (state.offset + direction * CAMERA_HEIGHT_RATE * dt.min(0.1))
+            .clamp(-CAMERA_HEIGHT_LIMIT, CAMERA_HEIGHT_LIMIT);
+    }
+    if state.offset != 0.0 {
+        if let Some((camera, pos, target, key)) = height_camera_vectors(api, world) {
+            let p = unsafe { (api.dyn_getd)(pos, key) };
+            let t = unsafe { (api.dyn_getd)(target, key) };
+            if p.is_finite() && t.is_finite() {
+                write_number_field(api, pos, key, p + state.offset);
+                write_number_field(api, target, key, t + state.offset);
+                refresh_height_camera(camera);
+                state.applied = Some(HeightApplied {
+                    pos: pos as usize, target: target as usize,
+                    base_pos: p, base_target: t, offset: state.offset,
+                });
+            }
+        }
+    }
+    CAMERA_HEIGHT_STATE.with(|slot| slot.set(state));
 }
