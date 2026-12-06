@@ -434,6 +434,9 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                         if let Err(err) = ensure_camera_height_detour(api) {
                             log_line(&format!("camera height hook failed: {err}"));
                         }
+                        if let Err(err) = ensure_camp_camera_detour(api) {
+                            log_line(&format!("camp camera hook failed: {err}"));
+                        }
                         if PENDING_TOGGLE.load(Ordering::Acquire) {
                             log_line("hotkey ignored while toggle pending");
                             continue;
@@ -484,6 +487,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
     }
     if !desired_hidden && was_hidden {
         stop_held_camera_travel(game);
+        reset_camp_camera(game);
         reset_camera_height(game);
         stop_extended_pitch_on_exit(game);
         clear_camera_reset_snapshot();
@@ -521,6 +525,8 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
     // Set velocities before the game's camera update. A released key
     // produces zero travel immediately, not another accumulated movement.
     if desired_hidden && was_hidden {
+        discard_inactive_camp_camera(game);
+        if key_held(VK_NUMPAD5) { reset_camp_camera(game); }
         apply_held_camera_travel(game);
     }
     original(game, dt);
@@ -691,6 +697,7 @@ fn apply_admin_camera_keys_without_admin(game: *mut VDynamic) {
     if type_inherits_named(unsafe { (*world).t }, "world.World") {
         capture_camera_reset_snapshot(api, game, world);
         if key_pressed(VK_NUMPAD5) {
+            reset_camp_camera(game);
             reset_camera_height(game);
             PITCH_OVERRIDE_WORLD.with(|state| state.set(0));
             reset_admin_camera_travel(api, hashes, world, camera_travelling);
@@ -844,6 +851,14 @@ fn apply_held_camera_travel(game: *mut VDynamic) {
     }
     write_number_field(api, world, h.pitch_travelling_speed, pitch);
     write_number_field(api, world, h.rotation_travelling_speed, held_axis(VK_NUMPAD1, VK_NUMPAD3) * CAMERA_ANGULAR_TRAVEL_SPEED);
+    // Camp has its own persistent zoom and XY translation. Do not feed
+    // the same keys into the vanilla camp's temporary/admin-only path.
+    if ORIGINAL_CAMP_CAMERA.load(Ordering::Acquire) != 0 && active_camp(api, game).is_some() {
+        write_number_field(api, world, h.zoom_travelling_speed, 0.0);
+        write_number_field(api, travel, h.dx, 0.0);
+        write_number_field(api, travel, h.dy, 0.0);
+        return;
+    }
     let zoom = held_axis(VK_NUMPAD_ADD, VK_NUMPAD_SUBTRACT);
     write_number_field(api, world, h.zoom_travelling_speed, if zoom == 0.0 { 0.0 } else { zoom * camera_zoom_travel_rate(api, world) });
     let x = held_axis(VK_NUMPAD6, VK_NUMPAD4);
@@ -2886,7 +2901,10 @@ fn height_camera_vectors(api: &HashLinkApi, world: *mut VDynamic) -> Option<(*mu
     if world.is_null() || !type_inherits_named(unsafe { (*world).t }, "world.World") {
         return None;
     }
-    let scene = dyn_get_object(api, world, hash(api, "s3d"), "s3d")?;
+    scene_camera_vectors(api, world)
+}
+fn scene_camera_vectors(api: &HashLinkApi, owner: *mut VDynamic) -> Option<(*mut VDynamic, *mut VDynamic, *mut VDynamic, i32)> {
+    let scene = dyn_get_object(api, owner, hash(api, "s3d"), "s3d")?;
     let camera = dyn_get_object(api, scene, hash(api, "camera"), "camera")?;
     if !type_inherits_named(unsafe { (*camera).t }, "h3d.Camera") { return None; }
     let pos = dyn_get_object(api, camera, hash(api, "pos"), "pos")?;
@@ -2978,4 +2996,181 @@ unsafe extern "system" fn camera_height_detour(world: *mut VDynamic, dt: f64) {
         }
     }
     CAMERA_HEIGHT_STATE.with(|slot| slot.set(state));
+}
+
+
+// GridGameMode.updateDrag uses currentDist only while the vanilla zoom
+// travel speed is nonzero (or the game's dev freeCam is on). XY keyboard
+// travel is also gated behind Main.isAdmin. Use a presentation-only
+// transform after CampMode.update instead of modifying gameplay/admin flags.
+static ORIGINAL_CAMP_CAMERA: AtomicIsize = AtomicIsize::new(0);
+#[derive(Clone, Copy)]
+struct CampApplied {
+    pos: usize,
+    target: usize,
+    base_pos: [f64; 3],
+    base_target: [f64; 3],
+    written_pos: [f64; 3],
+    written_target: [f64; 3],
+}
+#[derive(Clone, Copy)]
+struct CampCameraState {
+    camp: usize,
+    pan: [f64; 2],
+    log_zoom: f64,
+    applied: Option<CampApplied>,
+}
+impl Default for CampCameraState {
+    fn default() -> Self {
+        Self { camp: 0, pan: [0.0; 2], log_zoom: 0.0, applied: None }
+    }
+}
+thread_local! {
+    static CAMP_CAMERA: Cell<CampCameraState> = Cell::new(CampCameraState::default());
+}
+fn ensure_camp_camera_detour(api: &HashLinkApi) -> Result<(), String> {
+    if ORIGINAL_CAMP_CAMERA.load(Ordering::Acquire) != 0 { return Ok(()); }
+    // The existing height hook resolves the same h3d.Camera.update method.
+    // Resolve independently so the camp fix also works if the height hook failed.
+    if HEIGHT_MATRIX_UPDATE.load(Ordering::Acquire) == 0 {
+        let runtime = find_runtime_context(api)?;
+        let matrix = find_method_site_from_metadata(&runtime, "h3d.Camera", "update")
+            .ok_or_else(|| "could not locate h3d.Camera.update".to_string())?;
+        HEIGHT_MATRIX_UPDATE.store(matrix.start as isize, Ordering::Release);
+    }
+    let runtime = find_runtime_context(api)?;
+    let site = find_method_site_from_metadata(&runtime, "world.camp.CampMode", "update")
+        .ok_or_else(|| "could not locate CampMode.update".to_string())?;
+    let trampoline = install_detour(site.start, camp_camera_detour as *const c_void)?;
+    ORIGINAL_CAMP_CAMERA.store(trampoline as isize, Ordering::Release);
+    log_line("installed CampMode.update persistent camera detour");
+    Ok(())
+}
+fn active_camp(api: &HashLinkApi, game: *mut VDynamic) -> Option<*mut VDynamic> {
+    let mode = dyn_get_object(api, game, hash(api, "mode"), "mode")?;
+    if type_inherits_named(unsafe { (*mode).t }, "world.camp.CampMode") { Some(mode) } else { None }
+}
+fn camp_vector_keys(api: &HashLinkApi, pos: *mut VDynamic, target: *mut VDynamic) -> Option<[i32; 3]> {
+    let names = ["x", "y", "z"];
+    let keys = names.map(|n| hash(api, n));
+    for vector in [pos, target] {
+        for (name, key) in names.into_iter().zip(keys) {
+            let ty = lookup_field_type(unsafe { (*vector).t }, key, name)?;
+            if unsafe { (*ty).kind } != 6 { return None; }
+        }
+    }
+    Some(keys)
+}
+fn camp_read_vector(api: &HashLinkApi, object: *mut VDynamic, keys: [i32; 3]) -> [f64; 3] {
+    keys.map(|key| unsafe { (api.dyn_getd)(object, key) })
+}
+fn camp_write_vector(api: &HashLinkApi, object: *mut VDynamic, keys: [i32; 3], values: [f64; 3]) {
+    for (key, value) in keys.into_iter().zip(values) {
+        write_number_field(api, object, key, value);
+    }
+}
+fn undo_camp_camera(api: &HashLinkApi, camp: *mut VDynamic, applied: CampApplied) {
+    let Some((camera, pos, target, _)) = scene_camera_vectors(api, camp) else { return; };
+    if pos as usize != applied.pos || target as usize != applied.target { return; }
+    let Some(keys) = camp_vector_keys(api, pos, target) else { return; };
+    let p = camp_read_vector(api, pos, keys);
+    let t = camp_read_vector(api, target, keys);
+    let matches = |a: [f64; 3], b: [f64; 3]| a.into_iter().zip(b).all(|(x, y)| (x - y).abs() < 0.00001);
+    let mut changed = false;
+    if matches(p, applied.written_pos) {
+        camp_write_vector(api, pos, keys, applied.base_pos);
+        changed = true;
+    }
+    if matches(t, applied.written_target) {
+        camp_write_vector(api, target, keys, applied.base_target);
+        changed = true;
+    }
+    if changed { refresh_height_camera(camera); }
+}
+fn reset_camp_camera(game: *mut VDynamic) {
+    let state = CAMP_CAMERA.with(|slot| slot.replace(CampCameraState::default()));
+    let Some(applied) = state.applied else { return; };
+    let Ok(api) = resolve_hashlink() else { return; };
+    if let Some(camp) = active_camp(api, game) {
+        if camp as usize == state.camp { undo_camp_camera(api, camp, applied); }
+    }
+}
+fn discard_inactive_camp_camera(game: *mut VDynamic) {
+    let Ok(api) = resolve_hashlink() else { return; };
+    let active = active_camp(api, game).map_or(0, |p| p as usize);
+    CAMP_CAMERA.with(|slot| {
+        if slot.get().camp != active { slot.set(CampCameraState::default()); }
+    });
+}
+unsafe extern "system" fn camp_camera_detour(camp: *mut VDynamic, dt: f64) {
+    let addr = ORIGINAL_CAMP_CAMERA.load(Ordering::Acquire);
+    if addr == 0 { return; }
+    let original: GameUpdateFn = unsafe { std::mem::transmute(addr) };
+    let mut state = CAMP_CAMERA.with(|slot| slot.replace(CampCameraState::default()));
+    if state.camp != camp as usize {
+        state = CampCameraState { camp: camp as usize, ..CampCameraState::default() };
+    }
+    let Ok(api) = resolve_hashlink() else {
+        CAMP_CAMERA.with(|slot| slot.set(state));
+        unsafe { original(camp, dt); }
+        return;
+    };
+    if let Some(applied) = state.applied.take() { undo_camp_camera(api, camp, applied); }
+    unsafe { original(camp, dt); }
+    if !hidden_active() || !REQUESTED_HIDDEN.load(Ordering::Relaxed) || key_held(VK_NUMPAD5) {
+        return;
+    }
+    if camp.is_null() || !type_inherits_named(unsafe { (*camp).t }, "world.camp.CampMode") { return; }
+    let Some((camera, pos, target, _)) = scene_camera_vectors(api, camp) else {
+        CAMP_CAMERA.with(|slot| slot.set(state)); return;
+    };
+    let Some(keys) = camp_vector_keys(api, pos, target) else {
+        CAMP_CAMERA.with(|slot| slot.set(state)); return;
+    };
+    let p = camp_read_vector(api, pos, keys);
+    let t = camp_read_vector(api, target, keys);
+    if !p.iter().chain(t.iter()).all(|v| v.is_finite()) {
+        CAMP_CAMERA.with(|slot| slot.set(state)); return;
+    }
+    let delta = std::array::from_fn::<_, 3, _>(|i| p[i] - t[i]);
+    let distance = delta.iter().map(|v| v*v).sum::<f64>().sqrt();
+    if !distance.is_finite() || distance < 0.001 {
+        CAMP_CAMERA.with(|slot| slot.set(state)); return;
+    }
+    if !key_held(VK_NUMPAD0) && dt.is_finite() && dt > 0.0 {
+        let dt = dt.min(0.1);
+        let zoom = held_axis(VK_NUMPAD_ADD, VK_NUMPAD_SUBTRACT);
+        state.log_zoom = (state.log_zoom - zoom * CAMERA_ANGULAR_RATE * dt)
+            .clamp(-2.302585092994046, 1.6094379124341003);
+        let x = held_axis(VK_NUMPAD6, VK_NUMPAD4);
+        let y = held_axis(VK_NUMPAD2, VK_NUMPAD8);
+        if x != 0.0 || y != 0.0 {
+            // Derive the same XY axes as GridGameMode's admin translation,
+            // including when the camera is looking almost vertically.
+            let az = dyn_get_object(api, camp, hash(api, "camera"), "camera")
+                .filter(|o| unsafe { (*(*(*o)).t).kind } == 15)
+                .map(|o| unsafe { (api.dyn_getd)(o, hash(api, "angleZ")) })
+                .filter(|a| a.is_finite());
+            let angle = az.map(|a| a + std::f64::consts::PI)
+                .unwrap_or_else(|| delta[1].atan2(delta[0]) - std::f64::consts::FRAC_PI_2);
+            let (sin, cos) = angle.sin_cos();
+            let norm = if x != 0.0 && y != 0.0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
+            let rate = (distance * state.log_zoom.exp() * CAMERA_ANGULAR_RATE).clamp(0.05, 40.0) * dt * norm;
+            state.pan[0] = (state.pan[0] + (x * cos - y * sin) * rate).clamp(-100.0, 100.0);
+            state.pan[1] = (state.pan[1] + (x * sin + y * cos) * rate).clamp(-100.0, 100.0);
+        }
+    }
+    if state.log_zoom != 0.0 || state.pan != [0.0; 2] {
+        let scale = state.log_zoom.exp();
+        let target_out = [t[0] + state.pan[0], t[1] + state.pan[1], t[2]];
+        let pos_out = std::array::from_fn(|i| target_out[i] + delta[i] * scale);
+        camp_write_vector(api, target, keys, target_out);
+        camp_write_vector(api, pos, keys, pos_out);
+        refresh_height_camera(camera);
+        state.applied = Some(CampApplied {
+            pos: pos as usize, target: target as usize,
+            base_pos: p, base_target: t, written_pos: pos_out, written_target: target_out,
+        });
+    }
+    CAMP_CAMERA.with(|slot| slot.set(state));
 }
