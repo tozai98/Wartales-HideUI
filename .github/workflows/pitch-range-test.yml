@@ -1,0 +1,19 @@
+name: HideUI extended pitch test
+on:
+  push:
+    branches: [pitch-range-test]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release --locked -p wartales-hideui-proxy-dinput8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Wartales-HideUI-Pitch-Test
+          path: target/release/dinput8.dll
+          if-no-files-found: error
