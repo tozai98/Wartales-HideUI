@@ -2756,7 +2756,7 @@ unsafe extern "system" fn title_update_detour(title: *mut VDynamic, dt: f64) {
 // world.World.updateInputsCamera clamps cameraAngle.y to +/-0.1 in the
 // non-admin game. updateCamera applies travel after that call and interpolates
 // view.ay. Preserve the pre-clamp value rather than changing global admin flags.
-const EXTENDED_PITCH_LIMIT: f64 = 1.0;
+const EXTENDED_PITCH_LIMIT: f64 = std::f64::consts::FRAC_PI_2;
 static ORIGINAL_PITCH_INPUT: AtomicIsize = AtomicIsize::new(0);
 
 fn ensure_pitch_input_detour(api: &HashLinkApi) -> Result<(), String> {
