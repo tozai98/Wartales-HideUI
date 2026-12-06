@@ -437,6 +437,9 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                         if let Err(err) = ensure_camp_camera_detour(api) {
                             log_line(&format!("camp camera hook failed: {err}"));
                         }
+                        if let Err(err) = ensure_fief_camera_detour(api) {
+                            log_line(&format!("fief camera hook failed: {err}"));
+                        }
                         if PENDING_TOGGLE.load(Ordering::Acquire) {
                             log_line("hotkey ignored while toggle pending");
                             continue;
@@ -487,6 +490,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
     }
     if !desired_hidden && was_hidden {
         stop_held_camera_travel(game);
+        reset_fief_camera(game);
         reset_camp_camera(game);
         reset_camera_height(game);
         stop_extended_pitch_on_exit(game);
@@ -525,8 +529,9 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
     // Set velocities before the game's camera update. A released key
     // produces zero travel immediately, not another accumulated movement.
     if desired_hidden && was_hidden {
+        discard_inactive_fief_camera(game);
         discard_inactive_camp_camera(game);
-        if key_held(VK_NUMPAD5) { reset_camp_camera(game); }
+        if key_held(VK_NUMPAD5) { reset_fief_camera(game); reset_camp_camera(game); }
         apply_held_camera_travel(game);
     }
     original(game, dt);
@@ -697,6 +702,7 @@ fn apply_admin_camera_keys_without_admin(game: *mut VDynamic) {
     if type_inherits_named(unsafe { (*world).t }, "world.World") {
         capture_camera_reset_snapshot(api, game, world);
         if key_pressed(VK_NUMPAD5) {
+            reset_fief_camera(game);
             reset_camp_camera(game);
             reset_camera_height(game);
             PITCH_OVERRIDE_WORLD.with(|state| state.set(0));
@@ -843,6 +849,11 @@ fn apply_held_camera_travel(game: *mut VDynamic) {
         return;
     }
 
+    // The Fief overview uses a separate scripted camera, not World.updateCamera.
+    if ORIGINAL_FIEF_CAMERA.load(Ordering::Acquire) != 0 && active_fief(api, game).is_some() {
+        reset_admin_camera_travel(api, h, world, travel);
+        return;
+    }
     let pitch = held_axis(VK_NUMPAD9, VK_NUMPAD7) * CAMERA_ANGULAR_TRAVEL_SPEED;
     if pitch != 0.0 && ORIGINAL_PITCH_INPUT.load(Ordering::Acquire) != 0 {
         if PITCH_OVERRIDE_WORLD.with(|state| state.replace(world as usize)) != world as usize {
@@ -3173,4 +3184,143 @@ unsafe extern "system" fn camp_camera_detour(camp: *mut VDynamic, dt: f64) {
         });
     }
     CAMP_CAMERA.with(|slot| slot.set(state));
+}
+
+
+// FiefMode.updateCamera renders the castle/quarter overview from a
+// scripted currentCam. Preserve the scripted camera and add a separate
+// presentation transform to the live scene camera, not to the prefab.
+static ORIGINAL_FIEF_CAMERA: AtomicIsize = AtomicIsize::new(0);
+#[derive(Clone, Copy, Default)]
+struct FiefCameraState {
+    mode: usize,
+    preset: usize,
+    pan: [f64; 3],
+    log_zoom: f64,
+    yaw: f64,
+    pitch: f64,
+    applied: Option<CampApplied>,
+}
+thread_local! {
+    static FIEF_CAMERA: Cell<FiefCameraState> = Cell::new(FiefCameraState::default());
+}
+fn ensure_fief_camera_detour(api: &HashLinkApi) -> Result<(), String> {
+    if ORIGINAL_FIEF_CAMERA.load(Ordering::Acquire) != 0 { return Ok(()); }
+    let runtime = find_runtime_context(api)?;
+    if HEIGHT_MATRIX_UPDATE.load(Ordering::Acquire) == 0 {
+        let matrix = find_method_site_from_metadata(&runtime, "h3d.Camera", "update")
+            .ok_or_else(|| "could not locate h3d.Camera.update".to_string())?;
+        HEIGHT_MATRIX_UPDATE.store(matrix.start as isize, Ordering::Release);
+    }
+    let site = find_method_site_from_metadata(&runtime, "st.player.fief.FiefMode", "updateCamera")
+        .ok_or_else(|| "could not locate FiefMode.updateCamera".to_string())?;
+    let trampoline = install_detour(site.start, fief_camera_detour as *const c_void)?;
+    ORIGINAL_FIEF_CAMERA.store(trampoline as isize, Ordering::Release);
+    log_line("installed FiefMode.updateCamera free-camera detour");
+    Ok(())
+}
+fn active_fief(api: &HashLinkApi, game: *mut VDynamic) -> Option<*mut VDynamic> {
+    let mode = dyn_get_object(api, game, hash(api, "mode"), "mode")?;
+    if type_inherits_named(unsafe { (*mode).t }, "st.player.fief.FiefMode") { Some(mode) } else { None }
+}
+fn reset_fief_camera(game: *mut VDynamic) {
+    let state = FIEF_CAMERA.with(|slot| slot.replace(FiefCameraState::default()));
+    let Some(applied) = state.applied else { return; };
+    let Ok(api) = resolve_hashlink() else { return; };
+    if let Some(mode) = active_fief(api, game) {
+        if mode as usize == state.mode { undo_camp_camera(api, mode, applied); return; }
+    }
+    // The Fief can share the world's scene. Restore only if the live
+    // vectors still contain exactly the values written by this mod.
+    if let Some(world) = resolve_world_object(api, game, hashes(api)) {
+        undo_camp_camera(api, world, applied);
+    }
+}
+fn discard_inactive_fief_camera(game: *mut VDynamic) {
+    let Ok(api) = resolve_hashlink() else { return; };
+    let active = active_fief(api, game).map_or(0, |p| p as usize);
+    if FIEF_CAMERA.with(|slot| slot.get().mode != active) { reset_fief_camera(game); }
+}
+unsafe extern "system" fn fief_camera_detour(mode: *mut VDynamic, dt: f64) {
+    let addr = ORIGINAL_FIEF_CAMERA.load(Ordering::Acquire);
+    if addr == 0 { return; }
+    let original: GameUpdateFn = unsafe { std::mem::transmute(addr) };
+    let mut state = FIEF_CAMERA.with(|slot| slot.replace(FiefCameraState::default()));
+    if state.mode != mode as usize {
+        state = FiefCameraState { mode: mode as usize, ..FiefCameraState::default() };
+    }
+    let Ok(api) = resolve_hashlink() else {
+        FIEF_CAMERA.with(|slot| slot.set(state));
+        unsafe { original(mode, dt); }
+        return;
+    };
+    if mode.is_null() || !type_inherits_named(unsafe { (*mode).t }, "st.player.fief.FiefMode") {
+        unsafe { original(mode, dt); }
+        return;
+    }
+    if let Some(applied) = state.applied.take() { undo_camp_camera(api, mode, applied); }
+    unsafe { original(mode, dt); }
+    if !hidden_active() || !REQUESTED_HIDDEN.load(Ordering::Relaxed) || key_held(VK_NUMPAD5) {
+        return;
+    }
+    let Some(preset) = dyn_get_object(api, mode, hash(api, "currentCam"), "currentCam") else { return; };
+    if state.preset != preset as usize {
+        state = FiefCameraState { mode: mode as usize, preset: preset as usize, ..FiefCameraState::default() };
+    }
+    let Some((camera, pos, target, _)) = scene_camera_vectors(api, mode) else {
+        FIEF_CAMERA.with(|slot| slot.set(state)); return;
+    };
+    // Never edit the authored preset itself.
+    if camera == preset { return; }
+    let Some(keys) = camp_vector_keys(api, pos, target) else {
+        FIEF_CAMERA.with(|slot| slot.set(state)); return;
+    };
+    let p = camp_read_vector(api, pos, keys);
+    let t = camp_read_vector(api, target, keys);
+    if !p.iter().chain(t.iter()).all(|v| v.is_finite()) { return; }
+    let delta = std::array::from_fn::<_, 3, _>(|i| p[i] - t[i]);
+    let distance = delta.iter().map(|v| v*v).sum::<f64>().sqrt();
+    if !distance.is_finite() || distance < 0.001 { return; }
+    let base_yaw = delta[1].atan2(delta[0]);
+    let base_pitch = (delta[2] / distance).clamp(-1.0, 1.0).asin();
+    if !key_held(VK_NUMPAD0) && dt.is_finite() && dt > 0.0 {
+        let dt = dt.min(0.1);
+        state.yaw = (state.yaw + held_axis(VK_NUMPAD1, VK_NUMPAD3) * CAMERA_ANGULAR_RATE * dt)
+            .rem_euclid(std::f64::consts::TAU);
+        // Keep the camera just off the poles so its up vector never
+        // becomes collinear with the direction of view.
+        let pole = std::f64::consts::FRAC_PI_2 - 0.001;
+        let pitch = held_axis(VK_NUMPAD9, VK_NUMPAD7) * CAMERA_ANGULAR_RATE * dt;
+        if pitch != 0.0 {
+            state.pitch = (base_pitch + state.pitch + pitch).clamp(-pole, pole) - base_pitch;
+        }
+        state.log_zoom = (state.log_zoom - held_axis(VK_NUMPAD_ADD, VK_NUMPAD_SUBTRACT) * CAMERA_ANGULAR_RATE * dt)
+            .clamp(-2.302585092994046, 1.6094379124341003);
+        let x = held_axis(VK_NUMPAD6, VK_NUMPAD4);
+        let y = held_axis(VK_NUMPAD2, VK_NUMPAD8);
+        let z = held_axis(VK_PAGE_UP, VK_PAGE_DOWN);
+        let (sin, cos) = (base_yaw + state.yaw).sin_cos();
+        let norm = (x*x + y*y + z*z).sqrt().max(1.0);
+        let rate = (distance * state.log_zoom.exp() * CAMERA_ANGULAR_RATE).clamp(0.5, 40.0) * dt / norm;
+        state.pan[0] = (state.pan[0] + (x * -sin + y * cos) * rate).clamp(-1000.0, 1000.0);
+        state.pan[1] = (state.pan[1] + (x * cos + y * sin) * rate).clamp(-1000.0, 1000.0);
+        state.pan[2] = (state.pan[2] + z * rate).clamp(-CAMERA_HEIGHT_LIMIT, CAMERA_HEIGHT_LIMIT);
+    }
+    if state.log_zoom != 0.0 || state.yaw != 0.0 || state.pitch != 0.0 || state.pan != [0.0; 3] {
+        let radius = distance * state.log_zoom.exp();
+        let (sy, cy) = (base_yaw + state.yaw).sin_cos();
+        let pole = std::f64::consts::FRAC_PI_2 - 0.001;
+        let (sp, cp) = (base_pitch + state.pitch).clamp(-pole, pole).sin_cos();
+        let offset = [radius * cp * cy, radius * cp * sy, radius * sp];
+        let target_out = std::array::from_fn(|i| t[i] + state.pan[i]);
+        let pos_out = std::array::from_fn(|i| target_out[i] + offset[i]);
+        camp_write_vector(api, target, keys, target_out);
+        camp_write_vector(api, pos, keys, pos_out);
+        refresh_height_camera(camera);
+        state.applied = Some(CampApplied {
+            pos: pos as usize, target: target as usize,
+            base_pos: p, base_target: t, written_pos: pos_out, written_target: target_out,
+        });
+    }
+    FIEF_CAMERA.with(|slot| slot.set(state));
 }
