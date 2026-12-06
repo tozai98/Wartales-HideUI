@@ -426,6 +426,9 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                         if let Err(err) = ensure_title_update_detour(api) {
                             log_line(&format!("title update hook failed: {err}"));
                         }
+                        if let Err(err) = ensure_pitch_input_detour(api) {
+                            log_line(&format!("extended pitch hook failed: {err}"));
+                        }
                         if PENDING_TOGGLE.load(Ordering::Acquire) {
                             log_line("hotkey ignored while toggle pending");
                             continue;
@@ -475,6 +478,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         ));
     }
     if !desired_hidden && was_hidden {
+        stop_extended_pitch_on_exit(game);
         clear_camera_reset_snapshot();
         log_line("entering restore branch");
         if let Err(err) = restore_freecam_follow_state(game) {
@@ -675,6 +679,7 @@ fn apply_admin_camera_keys_without_admin(game: *mut VDynamic) {
     if type_inherits_named(unsafe { (*world).t }, "world.World") {
         capture_camera_reset_snapshot(api, game, world);
         if key_pressed(VK_NUMPAD5) {
+            PITCH_OVERRIDE_WORLD.with(|state| state.set(0));
             reset_admin_camera_travel(api, hashes, world, camera_travelling);
             restore_camera_reset_snapshot(api, game, world);
             if let Err(err) = restore_freecam_follow_state(game) {
@@ -2542,6 +2547,8 @@ thread_local! {
     static CAMERA_RESET: std::cell::RefCell<Option<CameraResetSnapshot>> = const { std::cell::RefCell::new(None) };
     static TITLE_VISIBILITY: Cell<Option<(usize, usize, i32)>> = const { Cell::new(None) };
     static TITLE_LAST_TOGGLE: Cell<usize> = const { Cell::new(0) };
+    static PITCH_OVERRIDE_WORLD: Cell<usize> = const { Cell::new(0) };
+    static PITCH_LIMIT_REPORTED: Cell<bool> = const { Cell::new(false) };
 }
 static ORIGINAL_TITLE_UPDATE: AtomicIsize = AtomicIsize::new(0);
 static TITLE_TOGGLE_GENERATION: AtomicUsize = AtomicUsize::new(0);
@@ -2554,12 +2561,19 @@ fn adjust_pitch_travel(api: &HashLinkApi, world: *mut VDynamic, key: i32) {
     let value = unsafe { (api.dyn_getd)(world, key) };
     // A direction change starts a fresh movement instead of cancelling accumulated speed.
     let base = if value.is_finite() && value * direction > 0.0 { value } else { 0.0 };
-    let next = (base + direction * 0.05).clamp(-0.2, 0.2);
+    let next = (base + direction * 0.2).clamp(-2.0, 2.0);
+    if ORIGINAL_PITCH_INPUT.load(Ordering::Acquire) != 0
+        && type_inherits_named(unsafe { (*world).t }, "world.World")
+    {
+        PITCH_OVERRIDE_WORLD.with(|state| state.set(world as usize));
+        PITCH_LIMIT_REPORTED.with(|state| state.set(false));
+    }
     write_number_field(api, world, key, next);
     log_line(&format!("pitch travel {value} -> {next}"));
 }
 fn clear_camera_reset_snapshot() {
     CAMERA_RESET.with(|state| { state.borrow_mut().take(); });
+    PITCH_OVERRIDE_WORLD.with(|state| state.set(0));
 }
 fn camera_reset_mode(api: &HashLinkApi, game: *mut VDynamic) -> usize {
     dyn_get_object(api, game, hash(api, "mode"), "mode").map_or(0, |p| p as usize)
@@ -2591,6 +2605,7 @@ fn capture_camera_reset_snapshot(api: &HashLinkApi, game: *mut VDynamic, world: 
         let mut state = state.borrow_mut();
         if state.as_ref().is_some_and(|s| s.world == world as usize && s.mode == mode) { return; }
         *state = None;
+        PITCH_OVERRIDE_WORLD.with(|pitch| pitch.set(0));
         let Some(slots) = camera_reset_slots(api, world) else { return; };
         let values: Vec<f64> = slots.iter().map(|&(object, key)| unsafe { (api.dyn_getd)(object, key) }).collect();
         if !values.iter().all(|v| v.is_finite()) { return; }
@@ -2682,4 +2697,96 @@ unsafe extern "system" fn title_update_detour(title: *mut VDynamic, dt: f64) {
             unsafe { set_visible(root, 0); }
         }
     });
+}
+
+
+// Extend the pitch range only for HideUI's explicitly activated camera control.
+// world.World.updateInputsCamera clamps cameraAngle.y to +/-0.1 in the
+// non-admin game. updateCamera applies travel after that call and interpolates
+// view.ay. Preserve the pre-clamp value rather than changing global admin flags.
+const EXTENDED_PITCH_LIMIT: f64 = 1.0;
+static ORIGINAL_PITCH_INPUT: AtomicIsize = AtomicIsize::new(0);
+
+fn ensure_pitch_input_detour(api: &HashLinkApi) -> Result<(), String> {
+    if ORIGINAL_PITCH_INPUT.load(Ordering::Acquire) != 0 { return Ok(()); }
+    let runtime = find_runtime_context(api)?;
+    let site = find_method_site_from_metadata(&runtime, "world.World", "updateInputsCamera")
+        .ok_or_else(|| "could not locate world.World.updateInputsCamera".to_string())?;
+    let trampoline = install_detour(site.start, pitch_input_detour as *const c_void)?;
+    ORIGINAL_PITCH_INPUT.store(trampoline as isize, Ordering::Release);
+    log_line("installed World.updateInputsCamera extended pitch detour");
+    Ok(())
+}
+
+fn pitch_angle_object(api: &HashLinkApi, world: *mut VDynamic) -> Option<*mut VDynamic> {
+    let angle = dyn_get_object_loose(api, world, hash(api, "cameraAngle"), "cameraAngle")?;
+    if unsafe { (*(*angle).t).kind } != 15 { return None; }
+    Some(angle)
+}
+
+unsafe extern "system" fn pitch_input_detour(world: *mut VDynamic, dt: f64) {
+    let address = ORIGINAL_PITCH_INPUT.load(Ordering::Acquire);
+    if address == 0 { return; }
+    let original: GameUpdateFn = unsafe { std::mem::transmute(address) };
+    let active = !world.is_null()
+        && hidden_active()
+        && REQUESTED_HIDDEN.load(Ordering::Relaxed)
+        && PITCH_OVERRIDE_WORLD.with(|state| state.get() == world as usize);
+    if !active {
+        unsafe { original(world, dt); }
+        return;
+    }
+    let Ok(api) = resolve_hashlink() else {
+        unsafe { original(world, dt); }
+        return;
+    };
+    let Some(angle) = pitch_angle_object(api, world) else {
+        unsafe { original(world, dt); }
+        return;
+    };
+    let y = hash(api, "y");
+    let before = unsafe { (api.dyn_getd)(angle, y) };
+    unsafe { original(world, dt); }
+    // Resolve the live field again after the game's function returns.
+    let Some(angle) = pitch_angle_object(api, world) else { return; };
+    let after = unsafe { (api.dyn_getd)(angle, y) };
+    if !before.is_finite() || !after.is_finite() { return; }
+
+    // Restore only if the normal clamp has erased an extended pitch.
+    // Other input is preserved while inside the ordinary range.
+    let restored = if before.abs() > 0.100001 && after.abs() <= 0.100001 {
+        if !PITCH_LIMIT_REPORTED.with(|state| state.replace(true)) {
+            log_line(&format!("extended pitch bypassed vanilla clamp: {before} -> {after}"));
+        }
+        before
+    } else {
+        after
+    };
+    let bounded = restored.clamp(-EXTENDED_PITCH_LIMIT, EXTENDED_PITCH_LIMIT);
+    let speed_key = hashes(api).pitch_travelling_speed;
+    let speed = unsafe { (api.dyn_getd)(world, speed_key) };
+    // updateCamera adds speed*0.1*dt after this hook. Bound the
+    // next step too, and stop outward movement at the extended endpoint.
+    if speed.is_finite() && dt.is_finite() && dt > 0.0 {
+        let next = bounded + speed * 0.1 * dt;
+        if next > EXTENDED_PITCH_LIMIT && speed > 0.0 {
+            write_number_field(api, world, speed_key, ((EXTENDED_PITCH_LIMIT - bounded) / (0.1 * dt)).max(0.0));
+        } else if next < -EXTENDED_PITCH_LIMIT && speed < 0.0 {
+            write_number_field(api, world, speed_key, ((-EXTENDED_PITCH_LIMIT - bounded) / (0.1 * dt)).min(0.0));
+        }
+    }
+    if bounded != after {
+        write_number_field(api, angle, y, bounded);
+    }
+}
+
+fn stop_extended_pitch_on_exit(game: *mut VDynamic) {
+    let address = PITCH_OVERRIDE_WORLD.with(|state| state.replace(0));
+    if address == 0 { return; }
+    let Ok(api) = resolve_hashlink() else { return; };
+    let h = hashes(api);
+    let Some(world) = resolve_world_object(api, game, h) else { return; };
+    if world as usize == address {
+        write_number_field(api, world, h.pitch_travelling_speed, 0.0);
+    }
 }
