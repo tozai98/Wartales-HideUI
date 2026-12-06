@@ -483,6 +483,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         ));
     }
     if !desired_hidden && was_hidden {
+        stop_held_camera_travel(game);
         reset_camera_height(game);
         stop_extended_pitch_on_exit(game);
         clear_camera_reset_snapshot();
@@ -517,6 +518,11 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         return;
     }
 
+    // Set velocities before the game's camera update. A released key
+    // produces zero travel immediately, not another accumulated movement.
+    if desired_hidden && was_hidden {
+        apply_held_camera_travel(game);
+    }
     original(game, dt);
 
     let keep_hidden = hidden_active();
@@ -702,34 +708,6 @@ fn apply_admin_camera_keys_without_admin(game: *mut VDynamic) {
             log_line(&format!("freecam follow toggle skipped: {err}"));
         }
     }
-    adjust_pitch_travel(api, world, hashes.pitch_travelling_speed);
-    add_number_field_if_pressed(
-        api,
-        world,
-        hashes.rotation_travelling_speed,
-        VK_NUMPAD1,
-        0.1,
-    );
-    add_number_field_if_pressed(
-        api,
-        world,
-        hashes.rotation_travelling_speed,
-        VK_NUMPAD3,
-        -0.1,
-    );
-    add_number_field_if_pressed(api, world, hashes.zoom_travelling_speed, VK_NUMPAD_ADD, 0.1);
-    add_number_field_if_pressed(
-        api,
-        world,
-        hashes.zoom_travelling_speed,
-        VK_NUMPAD_SUBTRACT,
-        -0.1,
-    );
-    add_number_field_if_pressed(api, camera_travelling, hashes.dx, VK_NUMPAD4, -1.0);
-    add_number_field_if_pressed(api, camera_travelling, hashes.dx, VK_NUMPAD6, 1.0);
-    add_number_field_if_pressed(api, camera_travelling, hashes.dy, VK_NUMPAD8, -1.0);
-    add_number_field_if_pressed(api, camera_travelling, hashes.dy, VK_NUMPAD2, 1.0);
-
     if key_pressed(VK_NUMPAD0) {
         reset_admin_camera_travel(api, hashes, world, camera_travelling);
     }
@@ -787,18 +765,53 @@ fn resolve_world_object(
         .or_else(|| dyn_get_object(api, game, hashes.mode, "mode"))
 }
 
-fn add_number_field_if_pressed(
-    api: &HashLinkApi,
-    object: *mut VDynamic,
-    field_hash: i32,
-    virtual_key: i32,
-    delta: f64,
-) {
-    if !key_pressed(virtual_key) {
+// Held-state sampling rather than the low-bit key-press latch.
+// Opposing keys cancel and every inactive axis receives zero velocity.
+fn key_held(virtual_key: i32) -> bool {
+    unsafe { (GetAsyncKeyState(virtual_key) as u16 & 0x8000) != 0 }
+}
+
+fn held_axis(positive: i32, negative: i32) -> f64 {
+    match (key_held(positive), key_held(negative)) {
+        (true, false) => 1.0,
+        (false, true) => -1.0,
+        _ => 0.0,
+    }
+}
+
+fn apply_held_camera_travel(game: *mut VDynamic) {
+    let Ok(api) = resolve_hashlink() else { return; };
+    let h = hashes(api);
+    let Some(world) = resolve_world_object(api, game, h) else { return; };
+    if !type_inherits_named(unsafe { (*world).t }, "world.World") { return; }
+    let Some(travel) = dyn_get_object_loose(api, world, h.camera_travelling, "cameraTravelling") else { return; };
+
+    if key_held(VK_NUMPAD0) || key_held(VK_NUMPAD5) {
+        reset_admin_camera_travel(api, h, world, travel);
         return;
     }
-    let value = unsafe { (api.dyn_getd)(object, field_hash) };
-    write_number_field(api, object, field_hash, value + delta);
+
+    let pitch = held_axis(VK_NUMPAD9, VK_NUMPAD7) * 1.2;
+    if pitch != 0.0 && ORIGINAL_PITCH_INPUT.load(Ordering::Acquire) != 0 {
+        if PITCH_OVERRIDE_WORLD.with(|state| state.replace(world as usize)) != world as usize {
+            PITCH_LIMIT_REPORTED.with(|state| state.set(false));
+        }
+    }
+    write_number_field(api, world, h.pitch_travelling_speed, pitch);
+    write_number_field(api, world, h.rotation_travelling_speed, held_axis(VK_NUMPAD1, VK_NUMPAD3) * 0.6);
+    write_number_field(api, world, h.zoom_travelling_speed, held_axis(VK_NUMPAD_ADD, VK_NUMPAD_SUBTRACT) * 0.6);
+    write_number_field(api, travel, h.dx, held_axis(VK_NUMPAD6, VK_NUMPAD4) * 4.0);
+    write_number_field(api, travel, h.dy, held_axis(VK_NUMPAD2, VK_NUMPAD8) * 4.0);
+}
+
+fn stop_held_camera_travel(game: *mut VDynamic) {
+    let Ok(api) = resolve_hashlink() else { return; };
+    let h = hashes(api);
+    let Some(world) = resolve_world_object(api, game, h) else { return; };
+    if !type_inherits_named(unsafe { (*world).t }, "world.World") { return; }
+    if let Some(travel) = dyn_get_object_loose(api, world, h.camera_travelling, "cameraTravelling") {
+        reset_admin_camera_travel(api, h, world, travel);
+    }
 }
 
 fn reset_admin_camera_travel(
@@ -2560,24 +2573,6 @@ thread_local! {
 static ORIGINAL_TITLE_UPDATE: AtomicIsize = AtomicIsize::new(0);
 static TITLE_TOGGLE_GENERATION: AtomicUsize = AtomicUsize::new(0);
 static TITLE_HOOK_SEEN: AtomicBool = AtomicBool::new(false);
-fn adjust_pitch_travel(api: &HashLinkApi, world: *mut VDynamic, key: i32) {
-    let up = key_pressed(VK_NUMPAD7);
-    let down = key_pressed(VK_NUMPAD9);
-    if up == down { return; }
-    let direction: f64 = if up { -1.0 } else { 1.0 };
-    let value = unsafe { (api.dyn_getd)(world, key) };
-    // A direction change starts a fresh movement instead of cancelling accumulated speed.
-    let base = if value.is_finite() && value * direction > 0.0 { value } else { 0.0 };
-    let next = (base + direction * 0.2).clamp(-2.0, 2.0);
-    if ORIGINAL_PITCH_INPUT.load(Ordering::Acquire) != 0
-        && type_inherits_named(unsafe { (*world).t }, "world.World")
-    {
-        PITCH_OVERRIDE_WORLD.with(|state| state.set(world as usize));
-        PITCH_LIMIT_REPORTED.with(|state| state.set(false));
-    }
-    write_number_field(api, world, key, next);
-    log_line(&format!("pitch travel {value} -> {next}"));
-}
 fn clear_camera_reset_snapshot() {
     CAMERA_RESET.with(|state| { state.borrow_mut().take(); });
     PITCH_OVERRIDE_WORLD.with(|state| state.set(0));
@@ -2910,8 +2905,9 @@ unsafe extern "system" fn camera_height_detour(world: *mut VDynamic, dt: f64) {
     if !hidden_active() || !REQUESTED_HIDDEN.load(Ordering::Relaxed) {
         return;
     }
-    let up = unsafe { (GetAsyncKeyState(VK_PAGE_UP) as u16 & 0x8000) != 0 };
-    let down = unsafe { (GetAsyncKeyState(VK_PAGE_DOWN) as u16 & 0x8000) != 0 };
+    let stop = key_held(VK_NUMPAD0) || key_held(VK_NUMPAD5);
+    let up = !stop && key_held(VK_PAGE_UP);
+    let down = !stop && key_held(VK_PAGE_DOWN);
     if up != down && dt.is_finite() && dt > 0.0 {
         let direction = if up { 1.0 } else { -1.0 };
         state.offset = (state.offset + direction * CAMERA_HEIGHT_RATE * dt.min(0.1))
