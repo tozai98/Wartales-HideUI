@@ -49,6 +49,7 @@ const VK_NUMPAD1: i32 = 0x61;
 const VK_NUMPAD2: i32 = 0x62;
 const VK_NUMPAD3: i32 = 0x63;
 const VK_NUMPAD4: i32 = 0x64;
+const VK_NUMPAD5: i32 = 0x65;
 const VK_NUMPAD6: i32 = 0x66;
 const VK_NUMPAD7: i32 = 0x67;
 const VK_NUMPAD8: i32 = 0x68;
@@ -422,13 +423,18 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                                 "failed to install FiefCityWorld.update detour: {err}"
                             ));
                         }
-                        if PENDING_TOGGLE.swap(true, Ordering::Relaxed) {
+                        if let Err(err) = ensure_title_update_detour(api) {
+                            log_line(&format!("title update hook failed: {err}"));
+                        }
+                        if PENDING_TOGGLE.load(Ordering::Acquire) {
                             log_line("hotkey ignored while toggle pending");
                             continue;
                         }
                         LAST_HOTKEY_MS.store(now_ms, Ordering::Relaxed);
                         let requested = !REQUESTED_HIDDEN.load(Ordering::Relaxed);
                         REQUESTED_HIDDEN.store(requested, Ordering::Relaxed);
+                        PENDING_TOGGLE.store(true, Ordering::Release);
+                        TITLE_TOGGLE_GENERATION.fetch_add(1, Ordering::AcqRel);
                         log_line(&format!("requested hidden={requested}"));
                     }
                     Err(err) => log_line(&format!("failed to install Game.update detour: {err}")),
@@ -460,7 +466,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         return;
     }
 
-    let toggle_requested = PENDING_TOGGLE.swap(false, Ordering::Relaxed);
+    let toggle_requested = PENDING_TOGGLE.swap(false, Ordering::AcqRel);
     let was_hidden = hidden_active();
     let desired_hidden = REQUESTED_HIDDEN.load(Ordering::Relaxed);
     if toggle_requested || was_hidden != desired_hidden {
@@ -469,6 +475,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         ));
     }
     if !desired_hidden && was_hidden {
+        clear_camera_reset_snapshot();
         log_line("entering restore branch");
         if let Err(err) = restore_freecam_follow_state(game) {
             log_line(&format!("freecam follow restore skipped: {err}"));
@@ -508,6 +515,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         apply_admin_camera_keys_without_admin(game);
     }
     if !desired_hidden && !keep_hidden {
+        clear_camera_reset_snapshot();
         clear_hidden_targets();
         return;
     }
@@ -664,13 +672,25 @@ fn apply_admin_camera_keys_without_admin(game: *mut VDynamic) {
         return;
     };
 
+    if type_inherits_named(unsafe { (*world).t }, "world.World") {
+        capture_camera_reset_snapshot(api, game, world);
+        if key_pressed(VK_NUMPAD5) {
+            reset_admin_camera_travel(api, hashes, world, camera_travelling);
+            restore_camera_reset_snapshot(api, game, world);
+            if let Err(err) = restore_freecam_follow_state(game) {
+                log_line(&format!("Num5 follow restore skipped: {err}"));
+            }
+            return;
+        }
+    } else {
+        clear_camera_reset_snapshot();
+    }
     if key_pressed(VK_F2) {
         if let Err(err) = toggle_follow_player_for_freecam(api, game, hashes) {
             log_line(&format!("freecam follow toggle skipped: {err}"));
         }
     }
-    add_number_field_if_pressed(api, world, hashes.pitch_travelling_speed, VK_NUMPAD7, -0.2);
-    add_number_field_if_pressed(api, world, hashes.pitch_travelling_speed, VK_NUMPAD9, 0.2);
+    adjust_pitch_travel(api, world, hashes.pitch_travelling_speed);
     add_number_field_if_pressed(
         api,
         world,
@@ -2502,4 +2522,164 @@ impl Drop for HandleGuard {
             }
         }
     }
+}
+
+
+// Experimental camera snapshot and title-screen support.
+const CAMERA_RESET_FIELDS: &[(&str, &[&str])] = &[
+    ("", &["adminZoom", "mouseZoom", "targetMouseZoom", "cameraZ"]),
+    ("cameraAngle", &["x", "y", "zoom"]),
+    ("cameraTarget", &["x", "y", "z"]),
+    ("cameraPos2DTarget", &["x", "y"]),
+    ("view", &["ax", "ay", "x", "y", "z"]),
+];
+struct CameraResetSnapshot {
+    world: usize,
+    mode: usize,
+    values: Vec<f64>,
+}
+thread_local! {
+    static CAMERA_RESET: std::cell::RefCell<Option<CameraResetSnapshot>> = const { std::cell::RefCell::new(None) };
+    static TITLE_VISIBILITY: Cell<Option<(usize, usize, i32)>> = const { Cell::new(None) };
+    static TITLE_LAST_TOGGLE: Cell<usize> = const { Cell::new(0) };
+}
+static ORIGINAL_TITLE_UPDATE: AtomicIsize = AtomicIsize::new(0);
+static TITLE_TOGGLE_GENERATION: AtomicUsize = AtomicUsize::new(0);
+static TITLE_HOOK_SEEN: AtomicBool = AtomicBool::new(false);
+fn adjust_pitch_travel(api: &HashLinkApi, world: *mut VDynamic, key: i32) {
+    let up = key_pressed(VK_NUMPAD7);
+    let down = key_pressed(VK_NUMPAD9);
+    if up == down { return; }
+    let direction: f64 = if up { -1.0 } else { 1.0 };
+    let value = unsafe { (api.dyn_getd)(world, key) };
+    // A direction change starts a fresh movement instead of cancelling accumulated speed.
+    let base = if value.is_finite() && value * direction > 0.0 { value } else { 0.0 };
+    let next = (base + direction * 0.05).clamp(-0.2, 0.2);
+    write_number_field(api, world, key, next);
+    log_line(&format!("pitch travel {value} -> {next}"));
+}
+fn clear_camera_reset_snapshot() {
+    CAMERA_RESET.with(|state| { state.borrow_mut().take(); });
+}
+fn camera_reset_mode(api: &HashLinkApi, game: *mut VDynamic) -> usize {
+    dyn_get_object(api, game, hash(api, "mode"), "mode").map_or(0, |p| p as usize)
+}
+fn camera_reset_slots(api: &HashLinkApi, world: *mut VDynamic) -> Option<Vec<(*mut VDynamic, i32)>> {
+    let mut slots = Vec::new();
+    for &(group, fields) in CAMERA_RESET_FIELDS {
+        let owner = if group.is_empty() {
+            world
+        } else {
+            let object = dyn_get_object_loose(api, world, hash(api, group), group)?;
+            if unsafe { (*(*object).t).kind } != 15 { return None; }
+            object
+        };
+        for &field in fields {
+            let key = hash(api, field);
+            if group.is_empty() {
+                let ty = lookup_field_type(unsafe { (*owner).t }, key, field)?;
+                if unsafe { (*ty).kind } != 6 { return None; }
+            }
+            slots.push((owner, key));
+        }
+    }
+    Some(slots)
+}
+fn capture_camera_reset_snapshot(api: &HashLinkApi, game: *mut VDynamic, world: *mut VDynamic) {
+    let mode = camera_reset_mode(api, game);
+    CAMERA_RESET.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.as_ref().is_some_and(|s| s.world == world as usize && s.mode == mode) { return; }
+        *state = None;
+        let Some(slots) = camera_reset_slots(api, world) else { return; };
+        let values: Vec<f64> = slots.iter().map(|&(object, key)| unsafe { (api.dyn_getd)(object, key) }).collect();
+        if !values.iter().all(|v| v.is_finite()) { return; }
+        *state = Some(CameraResetSnapshot { world: world as usize, mode, values });
+        log_line("Num5 camera snapshot captured");
+    });
+}
+fn restore_camera_reset_snapshot(api: &HashLinkApi, game: *mut VDynamic, world: *mut VDynamic) {
+    let mode = camera_reset_mode(api, game);
+    CAMERA_RESET.with(|state| {
+        let state = state.borrow();
+        let Some(s) = state.as_ref() else { log_line("Num5: no camera snapshot"); return; };
+        if s.world != world as usize || s.mode != mode { return; }
+        let Some(slots) = camera_reset_slots(api, world) else { log_line("Num5: camera fields unavailable"); return; };
+        if slots.len() != s.values.len() { return; }
+        for ((object, key), value) in slots.into_iter().zip(s.values.iter().copied()) {
+            write_number_field(api, object, key, value);
+        }
+        log_line("Num5 camera snapshot restored");
+    });
+}
+fn ensure_title_update_detour(api: &HashLinkApi) -> Result<(), String> {
+    if ORIGINAL_TITLE_UPDATE.load(Ordering::Acquire) != 0 { return Ok(()); }
+    let runtime = find_runtime_context(api)?;
+    let site = find_method_site_from_metadata(&runtime, "ui.win.TitleScreen", "update")
+        .ok_or_else(|| "could not locate ui.win.TitleScreen.update".to_string())?;
+    let trampoline = install_detour(site.start, title_update_detour as *const c_void)?;
+    ORIGINAL_TITLE_UPDATE.store(trampoline as isize, Ordering::Release);
+    log_line("installed TitleScreen.update detour");
+    Ok(())
+}
+fn title_visual(api: &HashLinkApi, title: *mut VDynamic) -> Option<*mut VDynamic> {
+    let get = |o, n: &str| dyn_get_object(api, o, hash(api, n), n);
+    // TitleScreen owns a separate two-dimensional window. Prefer the whole
+    // window (logos, buttons, labels), not the animated 3D background.
+    let win = get(title, "win")?;
+    if type_inherits_named(unsafe { (*win).t }, "h2d.Object") { return Some(win); }
+    let root = get(win, "root").or_else(|| get(win, "mainMenu"))?;
+    if type_inherits_named(unsafe { (*root).t }, "h2d.Object") { Some(root) } else { None }
+}
+unsafe extern "system" fn title_update_detour(title: *mut VDynamic, dt: f64) {
+    let address = ORIGINAL_TITLE_UPDATE.load(Ordering::Acquire);
+    if address == 0 { return; }
+    let original: GameUpdateFn = unsafe { std::mem::transmute(address) };
+    unsafe { original(title, dt); }
+    if !TITLE_HOOK_SEEN.swap(true, Ordering::Relaxed) {
+        log_line("TitleScreen.update detour entered");
+    }
+    let generation = TITLE_TOGGLE_GENERATION.load(Ordering::Acquire);
+    let requested = TITLE_LAST_TOGGLE.with(|last| last.get() != generation);
+    let Ok(api) = resolve_hashlink() else { return; };
+    if title.is_null() || !type_inherits_named(unsafe { (*title).t }, "ui.win.TitleScreen") { return; }
+    let Some(root) = title_visual(api, title) else {
+        if requested {
+            TITLE_LAST_TOGGLE.with(|last| last.set(generation));
+            PENDING_TOGGLE.store(false, Ordering::Release);
+            log_line("TitleScreen: UI root unavailable");
+            log_line(&format!("TitleScreen fields: {}", describe_field_names(unsafe { (*title).t })));
+        }
+        return;
+    };
+    let visible = hash(api, "visible");
+    let Some(ty) = lookup_field_type(unsafe { (*root).t }, visible, "visible") else {
+        if requested {
+            TITLE_LAST_TOGGLE.with(|last| last.set(generation));
+            PENDING_TOGGLE.store(false, Ordering::Release);
+            log_line("TitleScreen: visible field unavailable");
+        }
+        return;
+    };
+    let Ok(set_visible) = resolve_object_set_visible(api) else { return; };
+    let current = unsafe { (api.dyn_geti)(root, visible, ty) };
+    TITLE_VISIBILITY.with(|state| {
+        let saved = state.get().filter(|&(t, r, _)| t == title as usize && r == root as usize);
+        state.set(saved);
+        if requested {
+            TITLE_LAST_TOGGLE.with(|last| last.set(generation));
+            PENDING_TOGGLE.store(false, Ordering::Release);
+            if let Some((_, _, previous)) = saved {
+                unsafe { set_visible(root, previous); }
+                state.set(None);
+                log_line("TitleScreen UI restored");
+            } else {
+                state.set(Some((title as usize, root as usize, current)));
+                unsafe { set_visible(root, 0); }
+                log_line("TitleScreen UI hidden");
+            }
+        } else if saved.is_some() && current != 0 {
+            unsafe { set_visible(root, 0); }
+        }
+    });
 }

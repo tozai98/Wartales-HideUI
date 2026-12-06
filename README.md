@@ -1,9 +1,11 @@
 # Wartales-HideUI
 
-Runtime UI hide/show toggle for Wartales.
+Runtime UI hide/show toggle and screenshot camera controls for Wartales.
+
+This is the extended fork maintained by [tozai98](https://github.com/tozai98), based on the original [Wartales-HideUI by toastr85](https://github.com/toastr85/Wartales-HideUI).
 
 This project provides a single `dinput8.dll` drop-in for Wartales that adds an
-in-game hotkey to hide the normal UI.
+hotkey to hide the normal UI in-game and on the title screen.
 
 ![HideUI in action](docs/hideui-demo.jpg)
 
@@ -19,11 +21,28 @@ in-game hotkey to hide the normal UI.
 - hides known Camp/Tavern leftovers and scene `Exit` button remnants
 - preserves normal interactable hover / `Left Alt` outlines while HideUI is active
 
-## Hotkey
+## Controls
 
-```text
-F10
-```
+| Key | Action |
+| --- | --- |
+| F10 | Toggle UI in-game and on the title screen |
+| F2 | Toggle camera follow-player mode (freecam) |
+| Numpad 1 / 3 | Rotate camera |
+| Numpad 7 / 9 | Tilt camera |
+| Numpad 2 / 4 / 6 / 8 | Move camera |
+| Numpad + / - | Zoom |
+| Numpad 0 | Stop camera travel without changing the current view |
+| Numpad 5 | Restore the camera snapshot from when HideUI was enabled, including the original follow-player setting |
+
+Camera controls are active while HideUI is enabled in the game world. Enable Num Lock if needed.
+
+## Installation (Windows)
+
+Download the extended ZIP from [Releases](https://github.com/tozai98/Wartales-HideUI/releases), close Wartales, back up any existing `dinput8.dll`, and extract the new DLL into the folder containing the game executable. Launch normally. Rust and Visual Studio are **not** required for players.
+
+See [English installation instructions](Installation_EN.txt) or [Deutsche Installationsanleitung](Installation_DE.txt).
+
+## Hotkey configuration
 
 The first run creates `hideui.toml` next to `dinput8.dll`. Edit that file if
 you want a different key.
@@ -113,4 +132,4 @@ cargo build --release
 
 ## License
 
-MIT
+MIT. Original project copyright (c) 2026 toastr85. See [LICENSE](LICENSE). This fork is unofficial and not affiliated with Shiro Games.

@@ -1,0 +1,30 @@
+Wartales-HideUI Extended — v0.2.0-extended.1
+INSTALLATION (Windows)
+
+Original mod: toastr85 — https://github.com/toastr85/Wartales-HideUI
+Extended fork: tozai98 — https://github.com/tozai98/Wartales-HideUI
+Unofficial community modification; not affiliated with Shiro Games.
+
+1. Close Wartales.
+2. Locate the game installation folder. On Steam: Library > Wartales > Manage > Browse local files.
+3. Back up any existing dinput8.dll outside the game folder. This mod replaces that DLL; other mods using the same filename may be incompatible.
+4. Extract dinput8.dll from this ZIP into the folder containing the game executable.
+5. Launch Wartales normally. No Rust, Visual Studio, or other build tools are required.
+6. Press F10 to toggle the UI, including on the main menu.
+
+CAMERA CONTROLS (in the game world, while UI is hidden)
+F2 — toggle follow-player/free camera
+Numpad 1 / 3 — rotate
+Numpad 7 / 9 — tilt
+Numpad 2 / 4 / 6 / 8 — move
+Numpad + / - — zoom
+Numpad 0 — stop camera travel, retaining the current view
+Numpad 5 — restore the camera snapshot captured when HideUI was enabled
+
+Enable Num Lock if needed. The first launch creates hideui.toml beside the DLL if absent; an existing file can be kept. F10 is the default configured UI hotkey.
+
+UNINSTALLATION / TROUBLESHOOTING
+Close the game and remove this dinput8.dll, or restore your previous backed-up DLL. If there are issues, report the game version, steps to reproduce and logs/wartales_hideui.log to the fork's Issues page. Some DLC UI elements may not be supported. Game updates may break runtime hooks.
+
+The extended features were tested by the fork maintainer on the then-current game version. Other versions and all gameplay situations have not been independently verified.
+License: MIT (see LICENSE). Original copyright (c) 2026 toastr85.
