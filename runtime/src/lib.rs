@@ -54,8 +54,8 @@ const VK_NUMPAD6: i32 = 0x66;
 const VK_NUMPAD7: i32 = 0x67;
 const VK_NUMPAD8: i32 = 0x68;
 const VK_NUMPAD9: i32 = 0x69;
-const VK_NUMPAD_MULTIPLY: i32 = 0x6A;
-const VK_NUMPAD_DIVIDE: i32 = 0x6F;
+const VK_PAGE_DOWN: i32 = 0x22;
+const VK_PAGE_UP: i32 = 0x21;
 const VK_NUMPAD_ADD: i32 = 0x6B;
 const VK_NUMPAD_SUBTRACT: i32 = 0x6D;
 const VK_F2: i32 = 0x71;
@@ -2910,8 +2910,8 @@ unsafe extern "system" fn camera_height_detour(world: *mut VDynamic, dt: f64) {
     if !hidden_active() || !REQUESTED_HIDDEN.load(Ordering::Relaxed) {
         return;
     }
-    let up = unsafe { (GetAsyncKeyState(VK_NUMPAD_DIVIDE) as u16 & 0x8000) != 0 };
-    let down = unsafe { (GetAsyncKeyState(VK_NUMPAD_MULTIPLY) as u16 & 0x8000) != 0 };
+    let up = unsafe { (GetAsyncKeyState(VK_PAGE_UP) as u16 & 0x8000) != 0 };
+    let down = unsafe { (GetAsyncKeyState(VK_PAGE_DOWN) as u16 & 0x8000) != 0 };
     if up != down && dt.is_finite() && dt > 0.0 {
         let direction = if up { 1.0 } else { -1.0 };
         state.offset = (state.offset + direction * CAMERA_HEIGHT_RATE * dt.min(0.1))
