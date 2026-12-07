@@ -3446,7 +3446,7 @@ unsafe extern "system" fn fief_camera_detour(mode: *mut VDynamic, dt: f64) {
         }
         state.log_zoom = (state.log_zoom - held_axis(VK_NUMPAD_ADD, VK_NUMPAD_SUBTRACT) * CAMERA_ANGULAR_RATE * dt)
             .clamp(-2.302585092994046, 1.6094379124341003);
-        let x = held_axis(VK_NUMPAD6, VK_NUMPAD4);
+        let x = held_axis(VK_NUMPAD4, VK_NUMPAD6);
         let y = held_axis(VK_NUMPAD2, VK_NUMPAD8);
         let z = held_axis(VK_PAGE_UP, VK_PAGE_DOWN);
         let (sin, cos) = (base_yaw + state.yaw).sin_cos();
