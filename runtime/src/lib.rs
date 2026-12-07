@@ -3199,7 +3199,8 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
             .clamp(-2.302585092994046, 1.6094379124341003);
         let x = held_axis(VK_NUMPAD6, VK_NUMPAD4);
         let y = held_axis(VK_NUMPAD2, VK_NUMPAD8);
-        let z = if tavern { held_axis(VK_PAGE_UP, VK_PAGE_DOWN) } else { 0.0 };
+        // Both CampMode and TavernMode use this persistent XYZ offset.
+        let z = held_axis(VK_PAGE_UP, VK_PAGE_DOWN);
         if x != 0.0 || y != 0.0 || z != 0.0 {
             // Derive the same XY axes as GridGameMode's admin translation,
             // including when the camera is looking almost vertically.
