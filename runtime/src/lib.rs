@@ -508,6 +508,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
     let desired_hidden = REQUESTED_HIDDEN.load(Ordering::Relaxed);
     // Restore only the live deployment markers hidden in the previous frame.
     restore_battle_slot_models(game);
+    restore_battle_extra_visuals(game);
     if toggle_requested || was_hidden != desired_hidden {
         log_line(&format!(
             "frame state toggle_requested={toggle_requested} desired_hidden={desired_hidden} was_hidden={was_hidden}"
@@ -572,6 +573,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
     }
     if desired_hidden && keep_hidden {
         hide_battle_slot_models(game);
+        hide_battle_extra_visuals(game);
     }
     if !desired_hidden && !keep_hidden {
         clear_camera_reset_snapshot();
@@ -4042,4 +4044,143 @@ fn hide_battle_slot_models(game: *mut VDynamic) {
         log_line(&format!("F10: hidden {} battle deployment slot model(s)", hidden.len()));
     }
     HIDDEN_SLOT_MODELS.with(|s| *s.borrow_mut() = hidden);
+}
+
+
+// Battle-only visual cleanup. Windows and warning geometry are resolved
+// from live game objects, not from stale addresses or gameplay flags.
+// Restore just the visibility bits that we changed before simulation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BattleExtraKind { Passive, Objectives, Zone, Range }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BattleExtraId { battle: usize, owner: usize, object: usize, kind: BattleExtraKind }
+thread_local! {
+    static BATTLE_EXTRA_HIDDEN: std::cell::RefCell<Vec<BattleExtraId>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+static BATTLE_EXTRA_LOGGED: AtomicUsize = AtomicUsize::new(0);
+fn battle_visual_array(api: &HashLinkApi, owner: *mut VDynamic, name: &str) -> Vec<*mut VDynamic> {
+    let Some(array) = dyn_get_object(api, owner, hash(api, name), name) else { return Vec::new(); };
+    let ty = unsafe { (*array).t };
+    if !type_inherits_named(ty, "hl.types.ArrayObj") { return Vec::new(); }
+    let key = hash(api, "length");
+    let Some(length_ty) = lookup_field_type(ty, key, "length") else { return Vec::new(); };
+    if unsafe { (*length_ty).kind } != 3 { return Vec::new(); }
+    let length = unsafe { (api.dyn_geti)(array, key, length_ty) };
+    if !(1..=8192).contains(&length) { return Vec::new(); }
+    let addr = if let Some(&addr) = SLOT_ARRAY_GET.get() {
+        addr
+    } else {
+        let Ok(runtime) = find_runtime_context(api) else { return Vec::new(); };
+        let Some(site) = find_method_site_from_metadata(&runtime, "hl.types.ArrayObj", "getDyn") else { return Vec::new(); };
+        let _ = SLOT_ARRAY_GET.set(site.start);
+        site.start
+    };
+    let get: SlotArrayGetFn = unsafe { std::mem::transmute(addr) };
+    (0..length).filter_map(|i| {
+        let p = unsafe { get(array, i) };
+        if p.is_null() { None } else { Some(p) }
+    }).collect()
+}
+fn push_battle_extra(out: &mut Vec<BattleExtraId>, battle: *mut VDynamic,
+    owner: *mut VDynamic, obj: *mut VDynamic, kind: BattleExtraKind) {
+    if !out.iter().any(|id| id.object == obj as usize) {
+        out.push(BattleExtraId { battle: battle as usize, owner: owner as usize, object: obj as usize, kind });
+    }
+}
+fn collect_battle_warning_zone(api: &HashLinkApi, battle: *mut VDynamic,
+    zone: *mut VDynamic, out: &mut Vec<BattleExtraId>) {
+    if zone.is_null() { return; }
+    let ty = unsafe { (*zone).t };
+    // These are the indicator meshes for attack areas and polygon
+    // warning outlines. Do not hide GridZone fire/poison/weather FX.
+    if !type_inherits_named(ty, "battle.skill.ZoneView")
+        && !type_inherits_named(ty, "battle.skill.PolygonZone") { return; }
+    let Some(obj) = dyn_get_object(api, zone, hash(api, "obj"), "obj") else { return; };
+    if type_inherits_named(unsafe { (*obj).t }, "h3d.scene.Object") {
+        push_battle_extra(out, battle, zone, obj, BattleExtraKind::Zone);
+    }
+}
+fn live_battle_extra_visuals(api: &HashLinkApi, game: *mut VDynamic) -> Vec<BattleExtraId> {
+    let mut out = Vec::new();
+    let Some(battle) = active_battle(api, game) else { return out; };
+    let mut ui_owners = vec![battle];
+    for name in ["ui", "globalUI"] {
+        if let Some(ui) = dyn_get_object(api, game, hash(api, name), name) {
+            if type_inherits_named(unsafe { (*ui).t }, "ui.BaseUI") { ui_owners.push(ui); }
+        }
+    }
+    for ui in ui_owners {
+        for window in battle_visual_array(api, ui, "windows") {
+            let ty = unsafe { (*window).t };
+            let kind = if type_inherits_named(ty, "ui.battlemode.GroupPassive") {
+                BattleExtraKind::Passive
+            } else if type_inherits_named(ty, "ui.battlemode.BattleObjectives") {
+                BattleExtraKind::Objectives
+            } else { continue; };
+            push_battle_extra(&mut out, battle, window, window, kind);
+        }
+    }
+    if let Some(state) = dyn_get_object(api, battle, hash(api, "state"), "state") {
+        if type_inherits_named(unsafe { (*state).t }, "battle.State") {
+            for aoe in battle_visual_array(api, state, "activeAoEs") {
+                if !type_inherits_named(unsafe { (*aoe).t }, "battle.skill.AreaEffect") { continue; }
+                if let Some(zone) = dyn_get_object(api, aoe, hash(api, "zone"), "zone") {
+                    collect_battle_warning_zone(api, battle, zone, &mut out);
+                }
+            }
+        }
+    }
+    for zone in battle_visual_array(api, battle, "statesToUpdate") {
+        collect_battle_warning_zone(api, battle, zone, &mut out);
+    }
+    for range in battle_visual_array(api, battle, "ranges") {
+        if type_inherits_named(unsafe { (*range).t }, "h3d.scene.Graphics") {
+            push_battle_extra(&mut out, battle, range, range, BattleExtraKind::Range);
+        }
+    }
+    out
+}
+fn set_battle_extra_visible(api: &HashLinkApi, id: BattleExtraId, visible: bool) -> bool {
+    let obj = id.object as *mut VDynamic;
+    match id.kind {
+        BattleExtraKind::Zone | BattleExtraKind::Range => set_slot_model_visible(api, obj, visible),
+        BattleExtraKind::Passive | BattleExtraKind::Objectives => {
+            let key = hash(api, "visible");
+            let Some(ty) = lookup_field_type(unsafe { (*obj).t }, key, "visible") else { return false; };
+            if unsafe { (*ty).kind } != 7 { return false; }
+            let old = unsafe { (api.dyn_geti)(obj, key, ty) } != 0;
+            if old == visible { return false; }
+            // Direct presentation flag avoids LayerElement's focus side effects.
+            unsafe { (api.dyn_seti)(obj, key, ty, if visible { 1 } else { 0 }); }
+            true
+        }
+    }
+}
+fn restore_battle_extra_visuals(game: *mut VDynamic) {
+    let hidden = BATTLE_EXTRA_HIDDEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    if hidden.is_empty() { return; }
+    let Ok(api) = resolve_hashlink() else { return; };
+    for id in live_battle_extra_visuals(api, game) {
+        if hidden.contains(&id) { set_battle_extra_visible(api, id, true); }
+    }
+}
+fn hide_battle_extra_visuals(game: *mut VDynamic) {
+    let Ok(api) = resolve_hashlink() else { return; };
+    let mut hidden = Vec::new();
+    for id in live_battle_extra_visuals(api, game) {
+        if set_battle_extra_visible(api, id, false) {
+            let (bit, label) = match id.kind {
+                BattleExtraKind::Passive => (1, "GroupPassive"),
+                BattleExtraKind::Objectives => (2, "BattleObjectives"),
+                BattleExtraKind::Zone => (4, "warning zone model"),
+                BattleExtraKind::Range => (8, "range graphics"),
+            };
+            if BATTLE_EXTRA_LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                log_line(&format!("F10: hidden battle {label}"));
+            }
+            hidden.push(id);
+        }
+    }
+    BATTLE_EXTRA_HIDDEN.with(|s| *s.borrow_mut() = hidden);
 }
