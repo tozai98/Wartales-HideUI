@@ -3240,19 +3240,28 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
         // Both CampMode and TavernMode use this persistent XYZ offset.
         let z = held_axis(VK_PAGE_UP, VK_PAGE_DOWN);
         if x != 0.0 || y != 0.0 || z != 0.0 {
-            // Derive the same XY axes as GridGameMode's admin translation,
-            // including when the camera is looking almost vertically.
-            let az = dyn_get_object(api, camp, hash(api, "camera"), "camera")
-                .filter(|o| unsafe { (*(*(*o)).t).kind } == 15)
-                .map(|o| unsafe { (api.dyn_getd)(o, hash(api, "angleZ")) })
-                .filter(|a| a.is_finite());
-            let angle = az.map(|a| a + std::f64::consts::PI)
-                .unwrap_or_else(|| delta[1].atan2(delta[0]) - std::f64::consts::FRAC_PI_2);
-            let (sin, cos) = angle.sin_cos();
+            // Camp: use the actual scene camera's horizontal viewing
+            // direction, just like Battle.updateCamera. The internal
+            // grid yaw can differ from the rendered camera orientation.
+            // Keep the existing Tavern controls unchanged.
+            let (dx, dy) = if tavern {
+                let az = dyn_get_object(api, camp, hash(api, "camera"), "camera")
+                    .filter(|o| unsafe { (*(*(*o)).t).kind } == 15)
+                    .map(|o| unsafe { (api.dyn_getd)(o, hash(api, "angleZ")) })
+                    .filter(|a| a.is_finite());
+                let angle = az.map(|a| a + std::f64::consts::PI)
+                    .unwrap_or_else(|| delta[1].atan2(delta[0]) - std::f64::consts::FRAC_PI_2);
+                let (sin, cos) = angle.sin_cos();
+                (x * cos - y * sin, x * sin + y * cos)
+            } else {
+                let yaw = delta[1].atan2(delta[0]);
+                let (sin, cos) = yaw.sin_cos();
+                (-x * sin + y * cos, x * cos + y * sin)
+            };
             let norm = (x*x + y*y + z*z).sqrt().max(1.0);
             let rate = (distance * state.log_zoom.exp() * CAMERA_ANGULAR_RATE).clamp(0.05, 40.0) * dt / norm;
-            state.pan[0] = (state.pan[0] + (x * cos - y * sin) * rate).clamp(-100.0, 100.0);
-            state.pan[1] = (state.pan[1] + (x * sin + y * cos) * rate).clamp(-100.0, 100.0);
+            state.pan[0] = (state.pan[0] + dx * rate).clamp(-100.0, 100.0);
+            state.pan[1] = (state.pan[1] + dy * rate).clamp(-100.0, 100.0);
             state.pan[2] = (state.pan[2] + z * rate).clamp(-CAMERA_HEIGHT_LIMIT, CAMERA_HEIGHT_LIMIT);
         }
     }
