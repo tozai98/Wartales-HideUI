@@ -443,6 +443,12 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                         if let Err(err) = ensure_tavern_camera_detour(api) {
                             log_line(&format!("tavern camera hook failed: {err}"));
                         }
+                        if let Err(err) = ensure_battle_pan_detour(api) {
+                            log_line(&format!("battle camera hook failed: {err}"));
+                        }
+                        if let Err(err) = ensure_battle_key_detour(api) {
+                            log_line(&format!("battle Page key hook failed: {err}"));
+                        }
                         if PENDING_TOGGLE.load(Ordering::Acquire) {
                             log_line("hotkey ignored while toggle pending");
                             continue;
@@ -493,6 +499,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
     }
     if !desired_hidden && was_hidden {
         stop_held_camera_travel(game);
+        reset_battle_pan(game);
         reset_fief_camera(game);
         reset_camp_camera(game);
         reset_camera_height(game);
@@ -532,12 +539,15 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
     // Set velocities before the game's camera update. A released key
     // produces zero travel immediately, not another accumulated movement.
     if desired_hidden && was_hidden {
+        prepare_battle_pan(game);
         discard_inactive_fief_camera(game);
         discard_inactive_camp_camera(game);
         if key_held(VK_NUMPAD5) { reset_fief_camera(game); reset_camp_camera(game); }
         apply_held_camera_travel(game);
     }
+    let battle_scope = BattleInputScope::enter(game, desired_hidden && was_hidden);
     original(game, dt);
+    drop(battle_scope);
 
     let keep_hidden = hidden_active();
     let desired_hidden = REQUESTED_HIDDEN.load(Ordering::Relaxed);
@@ -705,6 +715,7 @@ fn apply_admin_camera_keys_without_admin(game: *mut VDynamic) {
     if type_inherits_named(unsafe { (*world).t }, "world.World") {
         capture_camera_reset_snapshot(api, game, world);
         if key_pressed(VK_NUMPAD5) {
+            reset_battle_pan(game);
             reset_fief_camera(game);
             reset_camp_camera(game);
             reset_camera_height(game);
@@ -875,6 +886,11 @@ fn apply_held_camera_travel(game: *mut VDynamic) {
     }
     let zoom = held_axis(VK_NUMPAD_ADD, VK_NUMPAD_SUBTRACT);
     write_number_field(api, world, h.zoom_travelling_speed, if zoom == 0.0 { 0.0 } else { zoom * camera_zoom_travel_rate(api, world) });
+    if ORIGINAL_BATTLE_PAN.load(Ordering::Acquire) != 0 && active_battle(api, game).is_some() {
+        write_number_field(api, travel, h.dx, 0.0);
+        write_number_field(api, travel, h.dy, 0.0);
+        return;
+    }
     let x = held_axis(VK_NUMPAD6, VK_NUMPAD4);
     let y = held_axis(VK_NUMPAD2, VK_NUMPAD8);
     let rate = if x == 0.0 && y == 0.0 { 0.0 } else { camera_translation_rate(api, world) };
@@ -2986,6 +3002,9 @@ unsafe extern "system" fn camera_height_detour(world: *mut VDynamic, dt: f64) {
     if !hidden_active() || !REQUESTED_HIDDEN.load(Ordering::Relaxed) {
         return;
     }
+    if BATTLE_INPUT_SCOPE.with(|s| s.get()) && ORIGINAL_BATTLE_PAN.load(Ordering::Acquire) != 0 {
+        return;
+    }
     let stop = key_held(VK_NUMPAD0) || key_held(VK_NUMPAD5);
     let up = !stop && key_held(VK_PAGE_UP);
     let down = !stop && key_held(VK_PAGE_DOWN);
@@ -3370,4 +3389,154 @@ unsafe extern "system" fn fief_camera_detour(mode: *mut VDynamic, dt: f64) {
         });
     }
     FIEF_CAMERA.with(|slot| slot.set(state));
+}
+
+
+// Battle.updateCamera is independent of the normal world camera.
+// Use a persistent visual XYZ offset after its native update. Neither
+// unit selection nor gameplay position is changed by the mod.
+static ORIGINAL_BATTLE_PAN: AtomicIsize = AtomicIsize::new(0);
+static ORIGINAL_BATTLE_KEY: AtomicIsize = AtomicIsize::new(0);
+#[derive(Clone, Copy, Default)]
+struct BattlePanState {
+    owner: usize,
+    pan: [f64; 3],
+    applied: Option<CampApplied>,
+}
+thread_local! {
+    static BATTLE_PAN: Cell<BattlePanState> = Cell::new(BattlePanState::default());
+    static BATTLE_INPUT_SCOPE: Cell<bool> = const { Cell::new(false) };
+}
+fn active_battle(api: &HashLinkApi, game: *mut VDynamic) -> Option<*mut VDynamic> {
+    let mode = dyn_get_object(api, game, hash(api, "mode"), "mode")?;
+    if type_inherits_named(unsafe { (*mode).t }, "battle.Battle") { Some(mode) } else { None }
+}
+struct BattleInputScope(bool);
+impl BattleInputScope {
+    fn enter(game: *mut VDynamic, enabled: bool) -> Self {
+        let active = enabled && resolve_hashlink().ok()
+            .and_then(|api| active_battle(api, game)).is_some();
+        Self(BATTLE_INPUT_SCOPE.with(|s| s.replace(active)))
+    }
+}
+impl Drop for BattleInputScope {
+    fn drop(&mut self) { BATTLE_INPUT_SCOPE.with(|s| s.set(self.0)); }
+}
+fn reset_battle_pan(game: *mut VDynamic) {
+    let state = BATTLE_PAN.with(|s| s.replace(BattlePanState::default()));
+    let Some(applied) = state.applied else { return; };
+    let Ok(api) = resolve_hashlink() else { return; };
+    if let Some(battle) = active_battle(api, game) {
+        if battle as usize == state.owner {
+            undo_camp_camera(api, battle, applied);
+            return;
+        }
+    }
+    if let Some(world) = resolve_world_object(api, game, hashes(api)) {
+        undo_camp_camera(api, world, applied);
+    }
+}
+fn prepare_battle_pan(game: *mut VDynamic) {
+    let Ok(api) = resolve_hashlink() else { return; };
+    let active = active_battle(api, game).map_or(0, |p| p as usize);
+    if key_held(VK_NUMPAD5) || BATTLE_PAN.with(|s| s.get().owner != active) {
+        reset_battle_pan(game);
+    }
+}
+fn ensure_battle_pan_detour(api: &HashLinkApi) -> Result<(), String> {
+    if ORIGINAL_BATTLE_PAN.load(Ordering::Acquire) != 0 { return Ok(()); }
+    let runtime = find_runtime_context(api)?;
+    if HEIGHT_MATRIX_UPDATE.load(Ordering::Acquire) == 0 {
+        let matrix = find_method_site_from_metadata(&runtime, "h3d.Camera", "update")
+            .ok_or_else(|| "could not locate h3d.Camera.update".to_string())?;
+        HEIGHT_MATRIX_UPDATE.store(matrix.start as isize, Ordering::Release);
+    }
+    let site = find_method_site_from_metadata(&runtime, "battle.Battle", "updateCamera")
+        .ok_or_else(|| "could not locate Battle.updateCamera".to_string())?;
+    let trampoline = install_detour(site.start, battle_pan_detour as *const c_void)?;
+    ORIGINAL_BATTLE_PAN.store(trampoline as isize, Ordering::Release);
+    log_line("installed Battle.updateCamera XYZ translation");
+    Ok(())
+}
+type BattleKeyFn = unsafe extern "system" fn(i32) -> u8;
+fn ensure_battle_key_detour(api: &HashLinkApi) -> Result<(), String> {
+    if ORIGINAL_BATTLE_KEY.load(Ordering::Acquire) != 0 { return Ok(()); }
+    if ORIGINAL_BATTLE_PAN.load(Ordering::Acquire) == 0 {
+        return Err("battle camera unavailable; keeping vanilla Page keys".to_string());
+    }
+    let runtime = find_runtime_context(api)?;
+    let site = find_method_site_from_metadata(&runtime, "hxd.$Key", "isPressed")
+        .or_else(|| find_method_site_from_metadata(&runtime, "hxd.Key", "isPressed"))
+        .ok_or_else(|| "could not locate hxd.Key.isPressed".to_string())?;
+    let trampoline = install_detour(site.start, battle_key_detour as *const c_void)?;
+    ORIGINAL_BATTLE_KEY.store(trampoline as isize, Ordering::Release);
+    log_line("installed battle Page Up/Down input filter");
+    Ok(())
+}
+unsafe extern "system" fn battle_key_detour(key: i32) -> u8 {
+    if (key == VK_PAGE_UP || key == VK_PAGE_DOWN)
+        && BATTLE_INPUT_SCOPE.with(|s| s.get())
+        && hidden_active() && REQUESTED_HIDDEN.load(Ordering::Acquire) {
+        return 0;
+    }
+    let addr = ORIGINAL_BATTLE_KEY.load(Ordering::Acquire);
+    if addr == 0 { return 0; }
+    let original: BattleKeyFn = unsafe { std::mem::transmute(addr) };
+    unsafe { original(key) }
+}
+unsafe extern "system" fn battle_pan_detour(battle: *mut VDynamic, dt: f64) {
+    let addr = ORIGINAL_BATTLE_PAN.load(Ordering::Acquire);
+    if addr == 0 { return; }
+    let original: GameUpdateFn = unsafe { std::mem::transmute(addr) };
+    let mut state = BATTLE_PAN.with(|s| s.replace(BattlePanState::default()));
+    if state.owner != battle as usize {
+        state = BattlePanState { owner: battle as usize, ..BattlePanState::default() };
+    }
+    let Ok(api) = resolve_hashlink() else {
+        BATTLE_PAN.with(|s| s.set(state));
+        unsafe { original(battle, dt); }
+        return;
+    };
+    if let Some(applied) = state.applied.take() { undo_camp_camera(api, battle, applied); }
+    unsafe { original(battle, dt); }
+    if !hidden_active() || !REQUESTED_HIDDEN.load(Ordering::Relaxed) || key_held(VK_NUMPAD5) { return; }
+    if battle.is_null() || !type_inherits_named(unsafe { (*battle).t }, "battle.Battle") { return; }
+    let Some((camera, pos, target, _)) = scene_camera_vectors(api, battle) else {
+        BATTLE_PAN.with(|s| s.set(state)); return;
+    };
+    let Some(keys) = camp_vector_keys(api, pos, target) else {
+        BATTLE_PAN.with(|s| s.set(state)); return;
+    };
+    let p = camp_read_vector(api, pos, keys);
+    let t = camp_read_vector(api, target, keys);
+    if !p.iter().chain(t.iter()).all(|v| v.is_finite()) { return; }
+    let delta = std::array::from_fn::<_, 3, _>(|i| p[i] - t[i]);
+    let distance = delta.iter().map(|v| v*v).sum::<f64>().sqrt();
+    if !distance.is_finite() || distance < 0.001 { return; }
+    if !key_held(VK_NUMPAD0) && dt.is_finite() && dt > 0.0 {
+        let x = held_axis(VK_NUMPAD6, VK_NUMPAD4);
+        let y = held_axis(VK_NUMPAD2, VK_NUMPAD8);
+        let z = if ORIGINAL_BATTLE_KEY.load(Ordering::Acquire) != 0 {
+            held_axis(VK_PAGE_UP, VK_PAGE_DOWN)
+        } else { 0.0 };
+        let yaw = delta[1].atan2(delta[0]);
+        let (sin, cos) = yaw.sin_cos();
+        let norm = (x*x + y*y + z*z).sqrt().max(1.0);
+        let rate = (distance * CAMERA_ANGULAR_RATE).clamp(0.5, 40.0) * dt.min(0.1) / norm;
+        state.pan[0] = (state.pan[0] + (-x * sin + y * cos) * rate).clamp(-1000.0, 1000.0);
+        state.pan[1] = (state.pan[1] + (x * cos + y * sin) * rate).clamp(-1000.0, 1000.0);
+        state.pan[2] = (state.pan[2] + z * rate).clamp(-CAMERA_HEIGHT_LIMIT, CAMERA_HEIGHT_LIMIT);
+    }
+    if state.pan != [0.0; 3] {
+        let pos_out = std::array::from_fn(|i| p[i] + state.pan[i]);
+        let target_out = std::array::from_fn(|i| t[i] + state.pan[i]);
+        camp_write_vector(api, pos, keys, pos_out);
+        camp_write_vector(api, target, keys, target_out);
+        refresh_height_camera(camera);
+        state.applied = Some(CampApplied {
+            pos: pos as usize, target: target as usize,
+            base_pos: p, base_target: t, written_pos: pos_out, written_target: target_out,
+        });
+    }
+    BATTLE_PAN.with(|s| s.set(state));
 }
