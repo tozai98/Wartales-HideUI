@@ -3424,16 +3424,113 @@ fn active_battle(api: &HashLinkApi, game: *mut VDynamic) -> Option<*mut VDynamic
     let mode = dyn_get_object(api, game, hash(api, "mode"), "mode")?;
     if type_inherits_named(unsafe { (*mode).t }, "battle.Battle") { Some(mode) } else { None }
 }
-struct BattleInputScope(bool);
+// No detour on the global Key.isPressed routine. Mask only the two
+// entries which Battle.update reads, during an active hidden battle frame.
+// The OS held-key sampling used by the free camera remains independent.
+static BATTLE_KEY_OWNER: OnceLock<Option<usize>> = OnceLock::new();
+static BATTLE_PAGE_MASK_LOGGED: AtomicBool = AtomicBool::new(false);
+static BATTLE_PAGE_UNAVAILABLE_LOGGED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static BATTLE_PAGE_MASKED: Cell<bool> = const { Cell::new(false) };
+}
+fn battle_page_buffer(api: &HashLinkApi, owner: *mut VDynamic) -> Option<(*mut VDynamic, *mut i32)> {
+    if owner.is_null() || !type_inherits_named(unsafe { (*owner).t }, "hxd.$Key") {
+        return None;
+    }
+    let array = dyn_get_object(api, owner, hash(api, "keyPressed"), "keyPressed")?;
+    let ty = unsafe { (*array).t };
+    if !type_inherits_named(ty, "hl.types.ArrayBytes_Int") { return None; }
+    for name in ["length", "size"] {
+        let key = hash(api, name);
+        let field = lookup_field_type(ty, key, name)?;
+        if unsafe { (*field).kind } != 3 { return None; }
+        let count = unsafe { (api.dyn_geti)(array, key, field) };
+        if !(35..=65536).contains(&count) { return None; }
+    }
+    let key = hash(api, "bytes");
+    let field = lookup_field_type(ty, key, "bytes")?;
+    if unsafe { (*field).kind } != 8 { return None; }
+    let data = unsafe { (api.dyn_getp)(array, key, field) } as *mut i32;
+    if data.is_null() || (data as usize) % size_of::<i32>() != 0 { return None; }
+    // Only the two int32 entries for PGUP=33 and PGDOWN=34.
+    let start = (data as usize).checked_add(33 * size_of::<i32>())?;
+    let end = start.checked_add(2 * size_of::<i32>())?;
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+    if unsafe { VirtualQuery(start as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) }
+        != size_of::<MEMORY_BASIC_INFORMATION>() { return None; }
+    let limit = (mbi.BaseAddress as usize).checked_add(mbi.RegionSize)?;
+    if mbi.State != MEM_COMMIT || mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0
+        || !matches!(mbi.Protect & 0xFF, PAGE_READWRITE | PAGE_WRITECOPY)
+        || start < mbi.BaseAddress as usize || end > limit { return None; }
+    Some((array, start as *mut i32))
+}
+struct ScopedBattlePageKeys {
+    api: &'static HashLinkApi,
+    owner: *mut VDynamic,
+    array: *mut VDynamic,
+    data: *mut i32,
+    original: [i32; 2],
+}
+impl ScopedBattlePageKeys {
+    fn begin(api: &'static HashLinkApi) -> Option<Self> {
+        let owner = (*BATTLE_KEY_OWNER.get_or_init(|| {
+            let runtime = find_runtime_context(api).ok()?;
+            resolve_static_object(&runtime, "hxd.$Key").map(|p| p as usize)
+        }))? as *mut VDynamic;
+        let (array, data) = battle_page_buffer(api, owner)?;
+        let original = unsafe { [data.read(), data.add(1).read()] };
+        unsafe { data.write(0); data.add(1).write(0); }
+        if !BATTLE_PAGE_MASK_LOGGED.swap(true, Ordering::Relaxed) {
+            log_line("battle Page Up/Down scoped input mask active (no global key detour)");
+        }
+        Some(Self { api, owner, array, data, original })
+    }
+}
+impl Drop for ScopedBattlePageKeys {
+    fn drop(&mut self) {
+        // Re-resolve the live array; never write into a replaced buffer.
+        if let Some((array, data)) = battle_page_buffer(self.api, self.owner) {
+            if array == self.array && data == self.data {
+                unsafe {
+                    for i in 0..2 {
+                        let p = data.add(i);
+                        if p.read() == 0 { p.write(self.original[i]); }
+                    }
+                }
+            }
+        }
+    }
+}
+struct BattleInputScope {
+    prev_battle: bool,
+    prev_mask: bool,
+    page: Option<ScopedBattlePageKeys>,
+}
 impl BattleInputScope {
     fn enter(game: *mut VDynamic, enabled: bool) -> Self {
-        let active = enabled && resolve_hashlink().ok()
-            .and_then(|api| active_battle(api, game)).is_some();
-        Self(BATTLE_INPUT_SCOPE.with(|s| s.replace(active)))
+        let api = if enabled { resolve_hashlink().ok() } else { None };
+        let battle = api.and_then(|api| active_battle(api, game));
+        let active = battle.is_some();
+        let page = if ORIGINAL_BATTLE_PAN.load(Ordering::Acquire) != 0 {
+            api.zip(battle).and_then(|(api, battle)| {
+                scene_camera_vectors(api, battle)?;
+                ScopedBattlePageKeys::begin(api)
+            })
+        } else { None };
+        if active && page.is_none() && !BATTLE_PAGE_UNAVAILABLE_LOGGED.swap(true, Ordering::Relaxed) {
+            log_line("battle Page key mask unavailable; leaving vanilla Page keys enabled");
+        }
+        let prev_battle = BATTLE_INPUT_SCOPE.with(|s| s.replace(active));
+        let prev_mask = BATTLE_PAGE_MASKED.with(|s| s.replace(page.is_some()));
+        Self { prev_battle, prev_mask, page }
     }
 }
 impl Drop for BattleInputScope {
-    fn drop(&mut self) { BATTLE_INPUT_SCOPE.with(|s| s.set(self.0)); }
+    fn drop(&mut self) {
+        drop(self.page.take());
+        BATTLE_PAGE_MASKED.with(|s| s.set(self.prev_mask));
+        BATTLE_INPUT_SCOPE.with(|s| s.set(self.prev_battle));
+    }
 }
 fn reset_battle_pan(game: *mut VDynamic) {
     let state = BATTLE_PAN.with(|s| s.replace(BattlePanState::default()));
@@ -3503,9 +3600,11 @@ unsafe extern "system" fn battle_pan_detour(battle: *mut VDynamic, dt: f64) {
     if !key_held(VK_NUMPAD0) && dt.is_finite() && dt > 0.0 {
         let x = held_axis(VK_NUMPAD6, VK_NUMPAD4);
         let y = held_axis(VK_NUMPAD2, VK_NUMPAD8);
-        // Until a battle-local input filter is available, keep Page keys
-        // assigned to vanilla unit selection. Never hook global Key.isPressed.
-        let z: f64 = 0.0;
+        // Fail closed: only move vertically when the vanilla Page key
+        // selection has actually been suppressed for this battle frame.
+        let z = if BATTLE_PAGE_MASKED.with(|s| s.get()) {
+            held_axis(VK_PAGE_UP, VK_PAGE_DOWN)
+        } else { 0.0 };
         let yaw = delta[1].atan2(delta[0]);
         let (sin, cos) = yaw.sin_cos();
         let norm = (x*x + y*y + z*z).sqrt().max(1.0);
