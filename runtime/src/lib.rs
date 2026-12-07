@@ -3197,35 +3197,44 @@ unsafe extern "system" fn tavern_camera_detour(mode: *mut VDynamic, dt: f64) {
     }
     unsafe { persistent_grid_camera_update(mode, dt, original); }
 }
-// Match the camera's own makeCameraMatrix (HL method 2008):
-// its first column is normalized cross(up, viewZ) and its second
-// column is cross(viewZ, right). Honor camera handedness.
+// Invert the projection of the two WORLD GROUND axes onto the
+// actual camera view plane. Do not mix height with the numpad axes.
 static CAMP_SCREEN_BASIS_LOGGED: AtomicBool = AtomicBool::new(false);
 static CAMP_SCREEN_BASIS_FAILED: AtomicBool = AtomicBool::new(false);
-fn camp_screen_basis(api: &HashLinkApi, camera: *mut VDynamic, delta: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
-    fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {
-        let n = v.iter().map(|x| x*x).sum::<f64>().sqrt();
-        if !n.is_finite() || n < 1e-8 { return None; }
-        Some(v.map(|x| x/n))
+fn camp_ground_axes(api: &HashLinkApi, camera: *mut VDynamic, delta: [f64; 3]) -> Option<([f64; 2], [f64; 2])> {
+    let matrix = dyn_get_object(api, camera, hash(api, "mcam"), "mcam")?;
+    let names = ["_11", "_21", "_12", "_22"];
+    let mut m = [0.0; 4];
+    for (i, name) in names.into_iter().enumerate() {
+        let key = hash(api, name);
+        let ty = lookup_field_type(unsafe { (*matrix).t }, key, name)?;
+        if unsafe { (*ty).kind } != 6 { return None; }
+        m[i] = unsafe { (api.dyn_getd)(matrix, key) };
     }
-    fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-        [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]
+    if !m.iter().all(|v| v.is_finite()) { return None; }
+    let [rx, ry, ux, uy] = m;
+    let det = rx * uy - ry * ux;
+    let normalize = |a: [f64; 2]| -> Option<[f64; 2]> {
+        let len = a[0].hypot(a[1]);
+        if !len.is_finite() || len < 1e-8 { return None; }
+        Some([a[0]/len, a[1]/len])
+    };
+    // A horizontal view projects the ground to a line. Fall back to
+    // horizontal world-relative motion there, rather than injecting Z.
+    let (right, forward) = if det.abs() >= 0.02 {
+        let sign = det.signum();
+        (normalize([uy * sign, -ux * sign])?,
+         normalize([-ry * sign, rx * sign])?)
+    } else {
+        let back = normalize([delta[0], delta[1]])?;
+        let mut right = [-back[1], back[0]];
+        if right[0]*rx + right[1]*ry < 0.0 { right = [-right[0], -right[1]]; }
+        (right, [-back[0], -back[1]])
+    };
+    if !CAMP_SCREEN_BASIS_LOGGED.swap(true, Ordering::Relaxed) {
+        log_line(&format!("Camp ground pan: mcam={m:?} det={det} right={right:?} forward={forward:?} delta={delta:?}"));
     }
-    let up = dyn_get_object(api, camera, hash(api, "up"), "up")?;
-    let keys = ["x","y","z"].map(|name| hash(api, name));
-    for (name,key) in ["x","y","z"].into_iter().zip(keys) {
-        let field = lookup_field_type(unsafe { (*up).t }, key, name)?;
-        if unsafe { (*field).kind } != 6 { return None; }
-    }
-    let up_hint = normalize(camp_read_vector(api, up, keys))?;
-    let key = hash(api, "rightHanded");
-    let ty = lookup_field_type(unsafe { (*camera).t }, key, "rightHanded")?;
-    if unsafe { (*ty).kind } != 7 { return None; }
-    let right_handed = unsafe { (api.dyn_geti)(camera, key, ty) } != 0;
-    let view_z = normalize(delta.map(|v| if right_handed { v } else { -v }))?;
-    let right = normalize(cross(up_hint, view_z))?;
-    let screen_up = normalize(cross(view_z, right))?;
-    Some((right, screen_up))
+    Some((right, forward))
 }
 unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: GameUpdateFn) {
     let mut state = CAMP_CAMERA.with(|slot| slot.replace(CampCameraState::default()));
@@ -3272,9 +3281,8 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
         // Both CampMode and TavernMode use this persistent XYZ offset.
         let z = held_axis(VK_PAGE_UP, VK_PAGE_DOWN);
         if x != 0.0 || y != 0.0 || z != 0.0 {
-            // Camp movement follows the actual camera's screen plane,
-            // not two projected ground-plane yaw vectors. The latter can
-            // appear collinear when viewed with a shallow or rolled camera.
+            // Camp pan remains strictly on the world ground plane.
+            // Only Page Up/Down contributes to the vertical offset.
             // Preserve the established Tavern behavior.
             let movement = if tavern {
                 let az = dyn_get_object(api, camp, hash(api, "camera"), "camera")
@@ -3285,16 +3293,22 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
                     .unwrap_or_else(|| delta[1].atan2(delta[0]) - std::f64::consts::FRAC_PI_2);
                 let (sin, cos) = angle.sin_cos();
                 [x * cos - y * sin, x * sin + y * cos, z]
-            } else if let Some((right, up)) = camp_screen_basis(api, camera, delta) {
-                if (x != 0.0 || y != 0.0) && !CAMP_SCREEN_BASIS_LOGGED.swap(true, Ordering::Relaxed) {
-                    log_line(&format!("Camp screen pan: right={right:?} up={up:?} camera_delta={delta:?}"));
-                }
-                std::array::from_fn(|i| x * right[i] - y * up[i] + if i == 2 { z } else { 0.0 })
             } else {
-                if (x != 0.0 || y != 0.0) && !CAMP_SCREEN_BASIS_FAILED.swap(true, Ordering::Relaxed) {
-                    log_line("Camp screen pan: camera basis unavailable; leaving XY unchanged");
+                // Rebuild mcam from the unmodified live pose after the
+                // native grid update, before computing the ground axes.
+                refresh_height_camera(camera);
+                if let Some((right, forward)) = camp_ground_axes(api, camera, delta) {
+                    let dx = x * right[0] - y * forward[0];
+                    let dy = x * right[1] - y * forward[1];
+                    let len = dx.hypot(dy);
+                    let scale = if len > 1e-8 { (x*x+y*y).sqrt()/len } else { 0.0 };
+                    [dx * scale, dy * scale, z]
+                } else {
+                    if (x != 0.0 || y != 0.0) && !CAMP_SCREEN_BASIS_FAILED.swap(true, Ordering::Relaxed) {
+                        log_line("Camp ground pan: view matrix unavailable; leaving XY unchanged");
+                    }
+                    [0.0, 0.0, z]
                 }
-                [0.0, 0.0, z]
             };
             let norm = (x*x + y*y + z*z).sqrt().max(1.0);
             let rate = (distance * state.log_zoom.exp() * CAMERA_ANGULAR_RATE).clamp(0.05, 40.0) * dt / norm;
