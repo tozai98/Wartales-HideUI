@@ -916,6 +916,20 @@ fn apply_held_camera_travel(game: *mut VDynamic) {
     let y = held_axis(VK_NUMPAD2, VK_NUMPAD8);
     let rate = if x == 0.0 && y == 0.0 { 0.0 } else { camera_translation_rate(api, world) };
     let diagonal = if x != 0.0 && y != 0.0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
+    // World.updateCamera transforms positive dx by (cos(angle.x),
+    // sin(angle.x)). Correct its sign against the visible camera.
+    let x = if x != 0.0 {
+        if let (Some((camera, _, _, _)), Some(angle)) =
+            (scene_camera_vectors(api, world), pitch_angle_object(api, world)) {
+            let key = hash(api, "x");
+            if lookup_field_type(unsafe { (*angle).t }, key, "x")
+                .is_some_and(|ty| unsafe { (*ty).kind } == 6) {
+                let yaw = unsafe { (api.dyn_getd)(angle, key) };
+                let (sin, cos) = yaw.sin_cos();
+                x * camera_lateral_sign(api, camera, [cos, sin])
+            } else { x }
+        } else { x }
+    } else { x };
     write_number_field(api, travel, h.dx, x * rate * diagonal);
     write_number_field(api, travel, h.dy, y * rate * diagonal);
 }
@@ -3201,6 +3215,42 @@ unsafe extern "system" fn tavern_camera_detour(mode: *mut VDynamic, dt: f64) {
 // actual camera view plane. Do not mix height with the numpad axes.
 static CAMP_SCREEN_BASIS_LOGGED: AtomicBool = AtomicBool::new(false);
 static CAMP_SCREEN_BASIS_FAILED: AtomicBool = AtomicBool::new(false);
+// Keep lateral motion aligned with positive view-space X. HashLink's
+// h3d.Camera.makeCameraMatrix writes the camera right vector into
+// _11, _21, _31. Only the SIGN is corrected; the accepted motion
+// geometry, speed and height remain untouched.
+fn lateral_sign(candidate: [f64; 2], right: [f64; 2]) -> f64 {
+    let dot = candidate[0]*right[0] + candidate[1]*right[1];
+    let length = candidate[0].hypot(candidate[1]) * right[0].hypot(right[1]);
+    if dot.is_finite() && length.is_finite() && length > 1e-8 && dot < -0.05*length {
+        -1.0
+    } else {
+        1.0
+    }
+}
+fn camera_lateral_sign(api: &HashLinkApi, camera: *mut VDynamic, candidate: [f64; 2]) -> f64 {
+    let Some(matrix) = dyn_get_object(api, camera, hash(api, "mcam"), "mcam") else { return 1.0; };
+    let mut right = [0.0; 2];
+    for (i, name) in ["_11", "_21"].into_iter().enumerate() {
+        let key = hash(api, name);
+        let Some(ty) = lookup_field_type(unsafe { (*matrix).t }, key, name) else { return 1.0; };
+        if unsafe { (*ty).kind } != 6 { return 1.0; }
+        right[i] = unsafe { (api.dyn_getd)(matrix, key) };
+    }
+    lateral_sign(candidate, right)
+}
+fn fief_lateral_sign(api: &HashLinkApi, camera: *mut VDynamic, back: [f64; 3], candidate: [f64; 2]) -> f64 {
+    let Some(up) = dyn_get_object(api, camera, hash(api, "up"), "up") else { return 1.0; };
+    let Some(keys) = camp_vector_keys(api, up, up) else { return 1.0; };
+    let u = camp_read_vector(api, up, keys);
+    let key = hash(api, "rightHanded");
+    let Some(ty) = lookup_field_type(unsafe { (*camera).t }, key, "rightHanded") else { return 1.0; };
+    if unsafe { (*ty).kind } != 7 { return 1.0; }
+    let sign = if unsafe { (api.dyn_geti)(camera, key, ty) } != 0 { 1.0 } else { -1.0 };
+    // makeCameraMatrix: right = cross(up, viewZ).
+    let right = [sign*(u[1]*back[2]-u[2]*back[1]), sign*(u[2]*back[0]-u[0]*back[2])];
+    lateral_sign(candidate, right)
+}
 fn camp_ground_axes(api: &HashLinkApi, camera: *mut VDynamic, delta: [f64; 3]) -> Option<([f64; 2], [f64; 2])> {
     let matrix = dyn_get_object(api, camera, hash(api, "mcam"), "mcam")?;
     let names = ["_11", "_21", "_12", "_22"];
@@ -3292,6 +3342,7 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
                 let angle = az.map(|a| a + std::f64::consts::PI)
                     .unwrap_or_else(|| delta[1].atan2(delta[0]) - std::f64::consts::FRAC_PI_2);
                 let (sin, cos) = angle.sin_cos();
+                let x = x * camera_lateral_sign(api, camera, [cos, sin]);
                 [x * cos - y * sin, x * sin + y * cos, z]
             } else {
                 // Rebuild mcam from the unmodified live pose after the
@@ -3436,7 +3487,9 @@ unsafe extern "system" fn fief_camera_detour(mode: *mut VDynamic, dt: f64) {
         // Keep the camera just off the poles so its up vector never
         // becomes collinear with the direction of view.
         let pole = std::f64::consts::FRAC_PI_2 - 0.001;
-        let pitch = held_axis(VK_NUMPAD9, VK_NUMPAD7) * CAMERA_ANGULAR_RATE * dt;
+        // Fief uses the elevation of pos-target, opposite to the
+        // native Camp/Tavern pitch convention. Num7 looks down.
+        let pitch = held_axis(VK_NUMPAD7, VK_NUMPAD9) * CAMERA_ANGULAR_RATE * dt;
         if pitch != 0.0 {
             state.pitch = (base_pitch + state.pitch + pitch).clamp(-pole, pole) - base_pitch;
         }
@@ -3446,6 +3499,10 @@ unsafe extern "system" fn fief_camera_detour(mode: *mut VDynamic, dt: f64) {
         let y = held_axis(VK_NUMPAD2, VK_NUMPAD8);
         let z = held_axis(VK_PAGE_UP, VK_PAGE_DOWN);
         let (sin, cos) = (base_yaw + state.yaw).sin_cos();
+        // Compare with the camera's right basis at the final orbit
+        // orientation, not with the unrotated scripted preset.
+        let (sp, cp) = (base_pitch + state.pitch).clamp(-pole, pole).sin_cos();
+        let x = x * fief_lateral_sign(api, camera, [cp*cos, cp*sin, sp], [-sin, cos]);
         let norm = (x*x + y*y + z*z).sqrt().max(1.0);
         let rate = (distance * state.log_zoom.exp() * CAMERA_ANGULAR_RATE).clamp(0.5, 40.0) * dt / norm;
         state.pan[0] = (state.pan[0] + (x * -sin + y * cos) * rate).clamp(-1000.0, 1000.0);
@@ -3719,6 +3776,7 @@ unsafe extern "system" fn battle_pan_detour(battle: *mut VDynamic, dt: f64) {
         } else { 0.0 };
         let yaw = delta[1].atan2(delta[0]);
         let (sin, cos) = yaw.sin_cos();
+        let x = x * camera_lateral_sign(api, camera, [-sin, cos]);
         let norm = (x*x + y*y + z*z).sqrt().max(1.0);
         let rate = (distance * CAMERA_ANGULAR_RATE).clamp(0.5, 40.0) * dt.min(0.1) / norm;
         state.pan[0] = (state.pan[0] + (-x * sin + y * cos) * rate).clamp(-1000.0, 1000.0);
