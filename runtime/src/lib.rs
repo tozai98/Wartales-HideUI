@@ -889,7 +889,11 @@ fn apply_held_camera_travel(game: *mut VDynamic) {
         reset_admin_camera_travel(api, h, world, travel);
         return;
     }
-    let pitch = held_axis(VK_NUMPAD9, VK_NUMPAD7) * CAMERA_ANGULAR_TRAVEL_SPEED;
+    // Camp, Tavern and Battle use the opposite pitch direction.
+    // Keep World and Fief bindings as they were.
+    let reverse_pitch = active_camp(api, game).is_some() || active_battle(api, game).is_some();
+    let pitch = held_axis(VK_NUMPAD9, VK_NUMPAD7) * CAMERA_ANGULAR_TRAVEL_SPEED
+        * if reverse_pitch { -1.0 } else { 1.0 };
     if pitch != 0.0 && ORIGINAL_PITCH_INPUT.load(Ordering::Acquire) != 0 {
         if PITCH_OVERRIDE_WORLD.with(|state| state.replace(world as usize)) != world as usize {
             PITCH_LIMIT_REPORTED.with(|state| state.set(false));
@@ -3710,7 +3714,7 @@ unsafe extern "system" fn battle_pan_detour(battle: *mut VDynamic, dt: f64) {
     let distance = delta.iter().map(|v| v*v).sum::<f64>().sqrt();
     if !distance.is_finite() || distance < 0.001 { return; }
     if !key_held(VK_NUMPAD0) && dt.is_finite() && dt > 0.0 {
-        let x = held_axis(VK_NUMPAD6, VK_NUMPAD4);
+        let x = held_axis(VK_NUMPAD4, VK_NUMPAD6);
         let y = held_axis(VK_NUMPAD2, VK_NUMPAD8);
         // Fail closed: only move vertically when the vanilla Page key
         // selection has actually been suppressed for this battle frame.
