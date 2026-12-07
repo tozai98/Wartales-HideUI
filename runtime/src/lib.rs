@@ -3548,6 +3548,11 @@ fn toggle_visual_fog(api: &HashLinkApi) {
     let map = ensure_fog_bitmap_draw(api);
     if let Err(err) = &screen { log_line(&format!("F8 world fog hook: {err}")); }
     if let Err(err) = &map { log_line(&format!("F8 map fog hook: {err}")); }
+    if map.is_ok() {
+        if let Err(err) = ensure_full_map_hooks(api) {
+            log_line(&format!("F8 full map hook: {err}"));
+        }
+    }
     if screen.is_ok() || map.is_ok() {
         FOG_SCREEN_SEEN.store(false, Ordering::Relaxed);
         FOG_MAP_SEEN.store(false, Ordering::Relaxed);
@@ -3625,4 +3630,143 @@ unsafe extern "system" fn fog_bitmap_detour(bitmap: *mut VDynamic, ctx: *mut VDy
         }
     }
     unsafe { original(bitmap, ctx); }
+}
+
+
+// MiniMap.init loads only the baked 2048px tiles intersecting state.fowBounds.
+// Expand the four numeric bounds for the duration of the ordinary map
+// initialization/update only. Do not call exploration/network setters or
+// alter fow bytes, locations, achievements or discovery flags.
+static ORIGINAL_FULL_MAP_INIT: AtomicIsize = AtomicIsize::new(0);
+static ORIGINAL_FULL_MAP_UPDATE: AtomicIsize = AtomicIsize::new(0);
+type FullMapInitFn = unsafe extern "system" fn(*mut VDynamic);
+
+fn install_checked_map_detour(target: usize, detour: *const c_void, original: &AtomicIsize) -> Result<(), String> {
+    let bytes = unsafe { slice::from_raw_parts(target as *const u8, 64) };
+    let mut decoder = Decoder::with_ip(64, bytes, target as u64, DecoderOptions::NONE);
+    let mut len = 0usize;
+    while decoder.can_decode() && len < PATCH_JUMP_SIZE {
+        let ins = decoder.decode();
+        if ins.is_invalid() || ins.is_ip_rel_memory_operand() ||
+            ins.flow_control() != iced_x86::FlowControl::Next {
+            return Err("map detour refused non-relocatable entry instruction".to_string());
+        }
+        len += ins.len();
+    }
+    if len < PATCH_JUMP_SIZE { return Err("map detour entry too short".to_string()); }
+    // A RIP-indirect absolute jump preserves RAX and all other registers
+    // when returning to the copied function. No relocation is needed for
+    // the checked straight-line prologue.
+    let trampoline = unsafe {
+        VirtualAlloc(null_mut(), len + 14, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+    } as *mut u8;
+    if trampoline.is_null() { return Err("map trampoline allocation failed".to_string()); }
+    unsafe {
+        copy_nonoverlapping(target as *const u8, trampoline, len);
+        let tail = trampoline.add(len);
+        copy_nonoverlapping([0xFFu8, 0x25, 0, 0, 0, 0].as_ptr(), tail, 6);
+        std::ptr::write_unaligned(tail.add(6) as *mut u64, (target + len) as u64);
+        FlushInstructionCache(GetCurrentProcess(), trampoline as *const c_void, len + 14);
+    }
+    let suspended = suspend_other_threads()?;
+    // Publish before other threads are allowed to enter the hook.
+    original.store(trampoline as isize, Ordering::Release);
+    let result = patch_code(target as *mut u8, len, detour);
+    if result.is_err() { original.store(0, Ordering::Release); }
+    resume_threads(&suspended);
+    result
+}
+fn ensure_full_map_hooks(api: &HashLinkApi) -> Result<(), String> {
+    let runtime = find_runtime_context(api)?;
+    if ORIGINAL_FULL_MAP_INIT.load(Ordering::Acquire) == 0 {
+        let site = find_method_site_from_metadata(&runtime, "ui.win.MiniMap", "init")
+            .ok_or_else(|| "could not locate MiniMap.init".to_string())?;
+        install_checked_map_detour(site.start, full_map_init_detour as *const c_void, &ORIGINAL_FULL_MAP_INIT)?;
+        log_line("F8: installed checked MiniMap.init tile loading hook");
+    }
+    if ORIGINAL_FULL_MAP_UPDATE.load(Ordering::Acquire) == 0 {
+        let site = find_method_site_from_metadata(&runtime, "ui.win.MiniMap", "update")
+            .ok_or_else(|| "could not locate MiniMap.update".to_string())?;
+        install_checked_map_detour(site.start, full_map_update_detour as *const c_void, &ORIGINAL_FULL_MAP_UPDATE)?;
+        log_line("F8: installed checked MiniMap.update panning hook");
+    }
+    Ok(())
+}
+struct ScopedMapBounds {
+    api: &'static HashLinkApi,
+    bounds: *mut VDynamic,
+    keys: [i32; 4],
+    original: [f64; 4],
+}
+impl Drop for ScopedMapBounds {
+    fn drop(&mut self) {
+        for (key, value) in self.keys.into_iter().zip(self.original) {
+            write_number_field(self.api, self.bounds, key, value);
+        }
+    }
+}
+fn expand_map_bounds(map: *mut VDynamic) -> Option<ScopedMapBounds> {
+    if !VISUAL_FOG_DISABLED.load(Ordering::Acquire) ||
+        ORIGINAL_MAP_BITMAP_DRAW.load(Ordering::Acquire) == 0 || map.is_null() {
+        return None;
+    }
+    let api = resolve_hashlink().ok()?;
+    // Only the ordinary map; never affect travel/quest-specific subclasses.
+    let ty = unsafe { (*map).t };
+    if ty.is_null() || unsafe { (*ty).kind } != TYPE_KIND_OBJ { return None; }
+    let obj = unsafe { (*ty).data as *mut HlTypeObj };
+    if obj.is_null() || read_utf16_ptr(unsafe { (*obj).name }, 128).as_deref() != Some("ui.win.MiniMap") {
+        return None;
+    }
+    let game = dyn_get_object(api, map, hash(api, "game"), "game")?;
+    let state = dyn_get_object(api, game, hash(api, "state"), "state")?;
+    let bounds = dyn_get_object(api, state, hash(api, "fowBounds"), "fowBounds")?;
+    if !type_inherits_named(unsafe { (*bounds).t }, "hxbit.ObjProxy_OxMax_Float_xMin_Float_yMax_Float_yMin_Float") {
+        return None;
+    }
+    let world = dyn_get_object(api, game, hash(api, "world"), "world")?;
+    let mesh = dyn_get_object(api, world, hash(api, "mesh"), "mesh")?;
+    let size_key = hash(api, "fowSize");
+    let size_ty = lookup_field_type(unsafe { (*mesh).t }, size_key, "fowSize")?;
+    if unsafe { (*size_ty).kind } != 3 { return None; }
+    let size = unsafe { (api.dyn_geti)(mesh, size_key, size_ty) };
+    if !(1..=65536).contains(&size) { return None; }
+    let names = ["xMin", "yMin", "xMax", "yMax"];
+    let keys = names.map(|name| hash(api, name));
+    for (name, key) in names.into_iter().zip(keys) {
+        let field_ty = lookup_field_type(unsafe { (*bounds).t }, key, name)?;
+        if unsafe { (*field_ty).kind } != 6 { return None; }
+    }
+    let original = keys.map(|key| unsafe { (api.dyn_getd)(bounds, key) });
+    if !original.iter().all(|v| v.is_finite()) { return None; }
+    let extent = size as f64;
+    let expanded = [original[0].min(0.0), original[1].min(0.0),
+                    original[2].max(extent), original[3].max(extent)];
+    let scope = ScopedMapBounds { api, bounds, keys, original };
+    for (key, value) in keys.into_iter().zip(expanded) {
+        write_number_field(api, bounds, key, value);
+    }
+    Some(scope)
+}
+unsafe extern "system" fn full_map_init_detour(map: *mut VDynamic) {
+    let addr = ORIGINAL_FULL_MAP_INIT.load(Ordering::Acquire);
+    if addr == 0 { return; }
+    let original: FullMapInitFn = unsafe { std::mem::transmute(addr) };
+    let scope = expand_map_bounds(map);
+    if let Some(ref scope) = scope {
+        log_line(&format!("F8: expanded tile-loading bounds from {:?}", scope.original));
+    }
+    unsafe { original(map); }
+    if scope.is_some() {
+        drop(scope);
+        log_line("F8: original exploration bounds restored after map init");
+    }
+}
+unsafe extern "system" fn full_map_update_detour(map: *mut VDynamic, dt: f64) {
+    let addr = ORIGINAL_FULL_MAP_UPDATE.load(Ordering::Acquire);
+    if addr == 0 { return; }
+    let original: GameUpdateFn = unsafe { std::mem::transmute(addr) };
+    let scope = expand_map_bounds(map);
+    unsafe { original(map, dt); }
+    drop(scope);
 }
