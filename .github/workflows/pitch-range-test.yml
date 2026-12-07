@@ -1,7 +1,7 @@
-name: HideUI camera height test
+name: HideUI fog and battle camera test
 on:
   push:
-    branches: [camera-height-test]
+    branches: [fog-of-war-test]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,6 +14,6 @@ jobs:
       - run: cargo +stable build --release --locked -p wartales-hideui-proxy-dinput8
       - uses: actions/upload-artifact@v4
         with:
-          name: Wartales-HideUI-Height-Test
+          name: Wartales-HideUI-Fog-Battle-Test
           path: target/release/dinput8.dll
           if-no-files-found: error
