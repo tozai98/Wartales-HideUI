@@ -459,9 +459,6 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                         if let Err(err) = ensure_battle_pan_detour(api) {
                             log_line(&format!("battle camera hook failed: {err}"));
                         }
-                        if let Err(err) = ensure_battle_key_detour(api) {
-                            log_line(&format!("battle Page key hook failed: {err}"));
-                        }
                         if PENDING_TOGGLE.load(Ordering::Acquire) {
                             log_line("hotkey ignored while toggle pending");
                             continue;
@@ -3413,7 +3410,6 @@ unsafe extern "system" fn fief_camera_detour(mode: *mut VDynamic, dt: f64) {
 // Use a persistent visual XYZ offset after its native update. Neither
 // unit selection nor gameplay position is changed by the mod.
 static ORIGINAL_BATTLE_PAN: AtomicIsize = AtomicIsize::new(0);
-static ORIGINAL_BATTLE_KEY: AtomicIsize = AtomicIsize::new(0);
 #[derive(Clone, Copy, Default)]
 struct BattlePanState {
     owner: usize,
@@ -3475,32 +3471,6 @@ fn ensure_battle_pan_detour(api: &HashLinkApi) -> Result<(), String> {
     log_line("installed Battle.updateCamera XYZ translation");
     Ok(())
 }
-type BattleKeyFn = unsafe extern "system" fn(i32) -> u8;
-fn ensure_battle_key_detour(api: &HashLinkApi) -> Result<(), String> {
-    if ORIGINAL_BATTLE_KEY.load(Ordering::Acquire) != 0 { return Ok(()); }
-    if ORIGINAL_BATTLE_PAN.load(Ordering::Acquire) == 0 {
-        return Err("battle camera unavailable; keeping vanilla Page keys".to_string());
-    }
-    let runtime = find_runtime_context(api)?;
-    let site = find_method_site_from_metadata(&runtime, "hxd.$Key", "isPressed")
-        .or_else(|| find_method_site_from_metadata(&runtime, "hxd.Key", "isPressed"))
-        .ok_or_else(|| "could not locate hxd.Key.isPressed".to_string())?;
-    let trampoline = install_detour(site.start, battle_key_detour as *const c_void)?;
-    ORIGINAL_BATTLE_KEY.store(trampoline as isize, Ordering::Release);
-    log_line("installed battle Page Up/Down input filter");
-    Ok(())
-}
-unsafe extern "system" fn battle_key_detour(key: i32) -> u8 {
-    if (key == VK_PAGE_UP || key == VK_PAGE_DOWN)
-        && BATTLE_INPUT_SCOPE.with(|s| s.get())
-        && hidden_active() && REQUESTED_HIDDEN.load(Ordering::Acquire) {
-        return 0;
-    }
-    let addr = ORIGINAL_BATTLE_KEY.load(Ordering::Acquire);
-    if addr == 0 { return 0; }
-    let original: BattleKeyFn = unsafe { std::mem::transmute(addr) };
-    unsafe { original(key) }
-}
 unsafe extern "system" fn battle_pan_detour(battle: *mut VDynamic, dt: f64) {
     let addr = ORIGINAL_BATTLE_PAN.load(Ordering::Acquire);
     if addr == 0 { return; }
@@ -3533,9 +3503,9 @@ unsafe extern "system" fn battle_pan_detour(battle: *mut VDynamic, dt: f64) {
     if !key_held(VK_NUMPAD0) && dt.is_finite() && dt > 0.0 {
         let x = held_axis(VK_NUMPAD6, VK_NUMPAD4);
         let y = held_axis(VK_NUMPAD2, VK_NUMPAD8);
-        let z = if ORIGINAL_BATTLE_KEY.load(Ordering::Acquire) != 0 {
-            held_axis(VK_PAGE_UP, VK_PAGE_DOWN)
-        } else { 0.0 };
+        // Until a battle-local input filter is available, keep Page keys
+        // assigned to vanilla unit selection. Never hook global Key.isPressed.
+        let z: f64 = 0.0;
         let yaw = delta[1].atan2(delta[0]);
         let (sin, cos) = yaw.sin_cos();
         let norm = (x*x + y*y + z*z).sqrt().max(1.0);
