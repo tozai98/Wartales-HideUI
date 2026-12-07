@@ -506,6 +506,8 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
     let toggle_requested = PENDING_TOGGLE.swap(false, Ordering::AcqRel);
     let was_hidden = hidden_active();
     let desired_hidden = REQUESTED_HIDDEN.load(Ordering::Relaxed);
+    // Restore only the live deployment markers hidden in the previous frame.
+    restore_battle_slot_models(game);
     if toggle_requested || was_hidden != desired_hidden {
         log_line(&format!(
             "frame state toggle_requested={toggle_requested} desired_hidden={desired_hidden} was_hidden={was_hidden}"
@@ -567,6 +569,9 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
     let desired_hidden = REQUESTED_HIDDEN.load(Ordering::Relaxed);
     if desired_hidden || keep_hidden {
         apply_admin_camera_keys_without_admin(game);
+    }
+    if desired_hidden && keep_hidden {
+        hide_battle_slot_models(game);
     }
     if !desired_hidden && !keep_hidden {
         clear_camera_reset_snapshot();
@@ -3421,13 +3426,62 @@ thread_local! {
     static BATTLE_INPUT_SCOPE: Cell<bool> = const { Cell::new(false) };
 }
 fn active_battle(api: &HashLinkApi, game: *mut VDynamic) -> Option<*mut VDynamic> {
-    let mode = dyn_get_object(api, game, hash(api, "mode"), "mode")?;
-    if type_inherits_named(unsafe { (*mode).t }, "battle.Battle") { Some(mode) } else { None }
+    for name in ["battle", "mode"] {
+        if let Some(battle) = dyn_get_object(api, game, hash(api, name), name) {
+            if type_inherits_named(unsafe { (*battle).t }, "battle.Battle") {
+                return Some(battle);
+            }
+        }
+    }
+    None
 }
 // No detour on the global Key.isPressed routine. Mask only the two
 // entries which Battle.update reads, during an active hidden battle frame.
 // The OS held-key sampling used by the free camera remains independent.
-static BATTLE_KEY_OWNER: OnceLock<Option<usize>> = OnceLock::new();
+static BATTLE_KEY_SLOT: OnceLock<usize> = OnceLock::new();
+
+// The current HLB has a single hxd.$Key global at index 7575, read by
+// isPressed. Its type object's global_value is unset (glob=0 in HLB).
+// Resolve via hl_module.globals_indexes/data; check the type and all
+// memory ranges before accepting the slot. On another game version
+// a mismatch leaves vanilla input intact.
+fn resolve_battle_key_owner(api: &HashLinkApi) -> Option<*mut VDynamic> {
+    let regions = collect_regions();
+    let slot = if let Some(&slot) = BATTLE_KEY_SLOT.get() {
+        slot
+    } else {
+        const KEY_GLOBAL: usize = 7575;
+        let runtime = find_runtime_context(api).ok()?;
+        let code = unsafe { &*(runtime.code as *const HlCode) };
+        if code.nglobals <= KEY_GLOBAL as i32 || code.globals.is_null() { return None; }
+        let ty_addr = read_usize_if_readable(&regions,
+            (code.globals as usize).checked_add(KEY_GLOBAL * size_of::<usize>())?)?;
+        if !is_range_readable(&regions, ty_addr, size_of::<HlType>()) ||
+            !type_inherits_named(ty_addr as *mut HlType, "hxd.$Key") { return None; }
+        // HashLink 1.13 hl_module: globals_size 0x0C, indices 0x10,
+        // globals_data 0x18; functions_ptrs 0x20 (already used).
+        let size = read_i32_if_readable(&regions, runtime.module.checked_add(0x0C)?)?;
+        let indices = read_usize_if_readable(&regions, runtime.module.checked_add(0x10)?)?;
+        let base = read_usize_if_readable(&regions, runtime.module.checked_add(0x18)?)?;
+        if size <= 0 || indices == 0 || base == 0 { return None; }
+        let off = read_i32_if_readable(&regions, indices.checked_add(KEY_GLOBAL * 4)?)?;
+        if off < 0 || (off as usize).checked_add(size_of::<usize>())? > size as usize {
+            return None;
+        }
+        let slot = base.checked_add(off as usize)?;
+        let value = read_usize_if_readable(&regions, slot)?;
+        if !is_valid_dynamic_object(&regions, value) ||
+            !type_inherits_named(unsafe { (*(value as *mut VDynamic)).t }, "hxd.$Key") { return None; }
+        let _ = BATTLE_KEY_SLOT.set(slot);
+        log_line("battle Page keys: resolved typed hxd.$Key module global");
+        slot
+    };
+    let value = read_usize_if_readable(&regions, slot)?;
+    if !is_valid_dynamic_object(&regions, value) { return None; }
+    let owner = value as *mut VDynamic;
+    if !type_inherits_named(unsafe { (*owner).t }, "hxd.$Key") { return None; }
+    Some(owner)
+}
 static BATTLE_PAGE_MASK_LOGGED: AtomicBool = AtomicBool::new(false);
 static BATTLE_PAGE_UNAVAILABLE_LOGGED: AtomicBool = AtomicBool::new(false);
 thread_local! {
@@ -3473,10 +3527,7 @@ struct ScopedBattlePageKeys {
 }
 impl ScopedBattlePageKeys {
     fn begin(api: &'static HashLinkApi) -> Option<Self> {
-        let owner = (*BATTLE_KEY_OWNER.get_or_init(|| {
-            let runtime = find_runtime_context(api).ok()?;
-            resolve_static_object(&runtime, "hxd.$Key").map(|p| p as usize)
-        }))? as *mut VDynamic;
+        let owner = resolve_battle_key_owner(api)?;
         let (array, data) = battle_page_buffer(api, owner)?;
         let original = unsafe { [data.read(), data.add(1).read()] };
         unsafe { data.write(0); data.add(1).write(0); }
@@ -3868,4 +3919,82 @@ unsafe extern "system" fn full_map_update_detour(map: *mut VDynamic, dt: f64) {
     let scope = expand_map_bounds(map);
     unsafe { original(map, dt); }
     drop(scope);
+}
+
+
+// Deployment spots are separate battle.UnitSlot 3D objects, not HUDs.
+// Read state.unitSlots using the game's own ArrayObj.getDyn, hide only
+// the model's visible flag (bit 2), and restore it before the next
+// simulation frame. Do not modify the slot, its unit, or interaction.
+type SlotArrayGetFn = unsafe extern "system" fn(*mut VDynamic, i32) -> *mut VDynamic;
+static SLOT_ARRAY_GET: OnceLock<usize> = OnceLock::new();
+static SLOT_MODELS_LOGGED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static HIDDEN_SLOT_MODELS: std::cell::RefCell<Vec<(usize, usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+fn live_battle_slot_models(api: &HashLinkApi, game: *mut VDynamic) -> Vec<(usize, usize, *mut VDynamic)> {
+    let mut result = Vec::new();
+    let Some(battle) = active_battle(api, game) else { return result; };
+    let Some(state) = dyn_get_object(api, battle, hash(api, "state"), "state") else { return result; };
+    if !type_inherits_named(unsafe { (*state).t }, "battle.State") { return result; }
+    let Some(slots) = dyn_get_object(api, state, hash(api, "unitSlots"), "unitSlots") else { return result; };
+    let ty = unsafe { (*slots).t };
+    if !type_inherits_named(ty, "hl.types.ArrayObj") { return result; }
+    let key = hash(api, "length");
+    let Some(length_ty) = lookup_field_type(ty, key, "length") else { return result; };
+    if unsafe { (*length_ty).kind } != 3 { return result; }
+    let length = unsafe { (api.dyn_geti)(slots, key, length_ty) };
+    if !(1..=512).contains(&length) { return result; }
+    let addr = if let Some(&addr) = SLOT_ARRAY_GET.get() {
+        addr
+    } else {
+        let Ok(runtime) = find_runtime_context(api) else { return result; };
+        let Some(site) = find_method_site_from_metadata(&runtime, "hl.types.ArrayObj", "getDyn") else { return result; };
+        let _ = SLOT_ARRAY_GET.set(site.start);
+        site.start
+    };
+    let get: SlotArrayGetFn = unsafe { std::mem::transmute(addr) };
+    for i in 0..length {
+        let slot = unsafe { get(slots, i) };
+        if slot.is_null() || !type_inherits_named(unsafe { (*slot).t }, "battle.UnitSlot") { continue; }
+        let Some(obj) = dyn_get_object(api, slot, hash(api, "obj"), "obj") else { continue; };
+        if type_inherits_named(unsafe { (*obj).t }, "h3d.scene.Object") {
+            result.push((battle as usize, slot as usize, obj));
+        }
+    }
+    result
+}
+fn set_slot_model_visible(api: &HashLinkApi, obj: *mut VDynamic, visible: bool) -> bool {
+    let key = hash(api, "flags");
+    let Some(ty) = lookup_field_type(unsafe { (*obj).t }, key, "flags") else { return false; };
+    if unsafe { (*ty).kind } != 3 { return false; }
+    let flags = unsafe { (api.dyn_geti)(obj, key, ty) };
+    let new_flags = if visible { flags | 2 } else { flags & !2 };
+    if flags == new_flags { return false; }
+    unsafe { (api.dyn_seti)(obj, key, ty, new_flags); }
+    true
+}
+fn restore_battle_slot_models(game: *mut VDynamic) {
+    let hidden = HIDDEN_SLOT_MODELS.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    if hidden.is_empty() { return; }
+    let Ok(api) = resolve_hashlink() else { return; };
+    for (battle, slot, obj) in live_battle_slot_models(api, game) {
+        if hidden.contains(&(battle, slot, obj as usize)) {
+            set_slot_model_visible(api, obj, true);
+        }
+    }
+}
+fn hide_battle_slot_models(game: *mut VDynamic) {
+    let Ok(api) = resolve_hashlink() else { return; };
+    let mut hidden = Vec::new();
+    for (battle, slot, obj) in live_battle_slot_models(api, game) {
+        if set_slot_model_visible(api, obj, false) {
+            hidden.push((battle, slot, obj as usize));
+        }
+    }
+    if !hidden.is_empty() && !SLOT_MODELS_LOGGED.swap(true, Ordering::Relaxed) {
+        log_line(&format!("F10: hidden {} battle deployment slot model(s)", hidden.len()));
+    }
+    HIDDEN_SLOT_MODELS.with(|s| *s.borrow_mut() = hidden);
 }
