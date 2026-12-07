@@ -42,6 +42,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const HOTKEY_ID: i32 = 0x5754;
+const FOG_HOTKEY_ID: i32 = 0x5755;
+const VK_F8: u32 = 0x77;
 const MOD_NOREPEAT_FLAGS: u32 = 0x4000;
 const HOTKEY_DEBOUNCE_MS: isize = 250;
 const VK_NUMPAD0: i32 = 0x60;
@@ -380,6 +382,10 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
         return 0;
     }
     log_line(&format!("registered hotkey {}", hotkey.key_name));
+    let fog_hotkey_ok = hotkey.virtual_key != VK_F8 && RegisterHotKey(
+        null_mut(), FOG_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_F8,
+    ) != 0;
+    log_line(if fog_hotkey_ok { "registered F8 fog-of-war toggle" } else { "could not register F8 fog-of-war toggle" });
     match resolve_hashlink() {
         Ok(api) => {
             let _ = hashes(api);
@@ -390,6 +396,13 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
 
     let mut msg: MSG = zeroed();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        if msg.message == WM_HOTKEY && msg.wParam == FOG_HOTKEY_ID as usize {
+            match resolve_hashlink() {
+                Ok(api) => toggle_visual_fog(api),
+                Err(err) => log_line(&format!("F8 fog toggle failed: {err}")),
+            }
+            continue;
+        }
         if msg.message == WM_HOTKEY && msg.wParam == HOTKEY_ID as usize {
             log_line("hotkey pressed");
             let now_ms = now_millis();
@@ -455,6 +468,9 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                         }
                         LAST_HOTKEY_MS.store(now_ms, Ordering::Relaxed);
                         let requested = !REQUESTED_HIDDEN.load(Ordering::Relaxed);
+                        if !requested {
+                            VISUAL_FOG_DISABLED.store(false, Ordering::Release);
+                        }
                         REQUESTED_HIDDEN.store(requested, Ordering::Relaxed);
                         PENDING_TOGGLE.store(true, Ordering::Release);
                         TITLE_TOGGLE_GENERATION.fetch_add(1, Ordering::AcqRel);
@@ -469,6 +485,7 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
         DispatchMessageW(&msg);
     }
 
+    if fog_hotkey_ok { UnregisterHotKey(null_mut(), FOG_HOTKEY_ID); }
     UnregisterHotKey(null_mut(), HOTKEY_ID);
     log_line("worker thread stopped");
     0
@@ -3539,4 +3556,103 @@ unsafe extern "system" fn battle_pan_detour(battle: *mut VDynamic, dt: f64) {
         });
     }
     BATTLE_PAN.with(|s| s.set(state));
+}
+
+
+// Rendering-only F8 toggle. Do not write exploration flags, fog pixels,
+// discovered locations or save data. Normal drawing resumes on toggle off.
+static VISUAL_FOG_DISABLED: AtomicBool = AtomicBool::new(false);
+static ORIGINAL_FOG_SCREEN_RENDER: AtomicIsize = AtomicIsize::new(0);
+static ORIGINAL_MAP_BITMAP_DRAW: AtomicIsize = AtomicIsize::new(0);
+static FOG_SCREEN_SEEN: AtomicBool = AtomicBool::new(false);
+static FOG_MAP_SEEN: AtomicBool = AtomicBool::new(false);
+type FogScreenFn = unsafe extern "system" fn(*mut VDynamic);
+type FogBitmapFn = unsafe extern "system" fn(*mut VDynamic, *mut VDynamic);
+fn toggle_visual_fog(api: &HashLinkApi) {
+    if VISUAL_FOG_DISABLED.load(Ordering::Acquire) {
+        VISUAL_FOG_DISABLED.store(false, Ordering::Release);
+        log_line("F8: normal fog drawing restored");
+        return;
+    }
+    let screen = ensure_fog_screen_render(api);
+    let map = ensure_fog_bitmap_draw(api);
+    if let Err(err) = &screen { log_line(&format!("F8 world fog hook: {err}")); }
+    if let Err(err) = &map { log_line(&format!("F8 map fog hook: {err}")); }
+    if screen.is_ok() || map.is_ok() {
+        FOG_SCREEN_SEEN.store(false, Ordering::Relaxed);
+        FOG_MAP_SEEN.store(false, Ordering::Relaxed);
+        VISUAL_FOG_DISABLED.store(true, Ordering::Release);
+        log_line("F8: visual fog bypass enabled");
+    } else {
+        log_line("F8: no fog hooks installed; game unchanged");
+    }
+}
+fn ensure_fog_screen_render(api: &HashLinkApi) -> Result<(), String> {
+    if ORIGINAL_FOG_SCREEN_RENDER.load(Ordering::Acquire) != 0 { return Ok(()); }
+    let runtime = find_runtime_context(api)?;
+    let site = find_method_site_from_metadata(&runtime, "h3d.pass.ScreenFx", "render")
+        .ok_or_else(|| "could not locate ScreenFx.render".to_string())?;
+    let trampoline = install_detour(site.start, fog_screen_detour as *const c_void)?;
+    ORIGINAL_FOG_SCREEN_RENDER.store(trampoline as isize, Ordering::Release);
+    log_line("installed world FogOfWar render filter");
+    Ok(())
+}
+fn ensure_fog_bitmap_draw(api: &HashLinkApi) -> Result<(), String> {
+    if ORIGINAL_MAP_BITMAP_DRAW.load(Ordering::Acquire) != 0 { return Ok(()); }
+    let runtime = find_runtime_context(api)?;
+    let site = find_method_site_from_metadata(&runtime, "h2d.Bitmap", "draw")
+        .ok_or_else(|| "could not locate Bitmap.draw".to_string())?;
+    let trampoline = install_detour(site.start, fog_bitmap_detour as *const c_void)?;
+    ORIGINAL_MAP_BITMAP_DRAW.store(trampoline as isize, Ordering::Release);
+    log_line("installed map fog bitmap filter");
+    Ok(())
+}
+unsafe extern "system" fn fog_screen_detour(effect: *mut VDynamic) {
+    let addr = ORIGINAL_FOG_SCREEN_RENDER.load(Ordering::Acquire);
+    if addr == 0 { return; }
+    let original: FogScreenFn = unsafe { std::mem::transmute(addr) };
+    if VISUAL_FOG_DISABLED.load(Ordering::Acquire) {
+        if let Ok(api) = resolve_hashlink() {
+            if let Some(shader) = dyn_get_object(api, effect, hash(api, "shader"), "shader") {
+                if type_inherits_named(unsafe { (*shader).t }, "gfx.shader.FogOfWar") {
+                    if !FOG_SCREEN_SEEN.swap(true, Ordering::Relaxed) {
+                        log_line("F8: skipped world FogOfWar shader");
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    unsafe { original(effect); }
+}
+fn bitmap_has_map_fog(api: &HashLinkApi, bitmap: *mut VDynamic) -> bool {
+    let mut node = dyn_get_object(api, bitmap, hash(api, "shaders"), "shaders");
+    // Match only the dedicated overlay created in MiniMap.init.
+    for _ in 0..64 {
+        let Some(list) = node else { break; };
+        if !type_inherits_named(unsafe { (*list).t }, "hxsl.ShaderList") { break; }
+        if let Some(shader) = dyn_get_object(api, list, hash(api, "s"), "s") {
+            if type_inherits_named(unsafe { (*shader).t }, "ui.win.MapFowShader") {
+                return true;
+            }
+        }
+        node = dyn_get_object(api, list, hash(api, "next"), "next");
+    }
+    false
+}
+unsafe extern "system" fn fog_bitmap_detour(bitmap: *mut VDynamic, ctx: *mut VDynamic) {
+    let addr = ORIGINAL_MAP_BITMAP_DRAW.load(Ordering::Acquire);
+    if addr == 0 { return; }
+    let original: FogBitmapFn = unsafe { std::mem::transmute(addr) };
+    if VISUAL_FOG_DISABLED.load(Ordering::Acquire) {
+        if let Ok(api) = resolve_hashlink() {
+            if bitmap_has_map_fog(api, bitmap) {
+                if !FOG_MAP_SEEN.swap(true, Ordering::Relaxed) {
+                    log_line("F8: skipped MapFowShader overlay");
+                }
+                return;
+            }
+        }
+    }
+    unsafe { original(bitmap, ctx); }
 }
