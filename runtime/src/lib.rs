@@ -3195,6 +3195,36 @@ unsafe extern "system" fn tavern_camera_detour(mode: *mut VDynamic, dt: f64) {
     }
     unsafe { persistent_grid_camera_update(mode, dt, original); }
 }
+// Match the camera's own makeCameraMatrix (HL method 2008):
+// its first column is normalized cross(up, viewZ) and its second
+// column is cross(viewZ, right). Honor camera handedness.
+static CAMP_SCREEN_BASIS_LOGGED: AtomicBool = AtomicBool::new(false);
+static CAMP_SCREEN_BASIS_FAILED: AtomicBool = AtomicBool::new(false);
+fn camp_screen_basis(api: &HashLinkApi, camera: *mut VDynamic, delta: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {
+        let n = v.iter().map(|x| x*x).sum::<f64>().sqrt();
+        if !n.is_finite() || n < 1e-8 { return None; }
+        Some(v.map(|x| x/n))
+    }
+    fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+        [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]
+    }
+    let up = dyn_get_object(api, camera, hash(api, "up"), "up")?;
+    let keys = ["x","y","z"].map(|name| hash(api, name));
+    for (name,key) in ["x","y","z"].into_iter().zip(keys) {
+        let field = lookup_field_type(unsafe { (*up).t }, key, name)?;
+        if unsafe { (*field).kind } != 6 { return None; }
+    }
+    let up_hint = normalize(camp_read_vector(api, up, keys))?;
+    let key = hash(api, "rightHanded");
+    let ty = lookup_field_type(unsafe { (*camera).t }, key, "rightHanded")?;
+    if unsafe { (*ty).kind } != 7 { return None; }
+    let right_handed = unsafe { (api.dyn_geti)(camera, key, ty) } != 0;
+    let view_z = normalize(delta.map(|v| if right_handed { v } else { -v }))?;
+    let right = normalize(cross(up_hint, view_z))?;
+    let screen_up = normalize(cross(view_z, right))?;
+    Some((right, screen_up))
+}
 unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: GameUpdateFn) {
     let mut state = CAMP_CAMERA.with(|slot| slot.replace(CampCameraState::default()));
     if state.camp != camp as usize {
@@ -3240,11 +3270,11 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
         // Both CampMode and TavernMode use this persistent XYZ offset.
         let z = held_axis(VK_PAGE_UP, VK_PAGE_DOWN);
         if x != 0.0 || y != 0.0 || z != 0.0 {
-            // Camp: use the actual scene camera's horizontal viewing
-            // direction, just like Battle.updateCamera. The internal
-            // grid yaw can differ from the rendered camera orientation.
-            // Keep the existing Tavern controls unchanged.
-            let (dx, dy) = if tavern {
+            // Camp movement follows the actual camera's screen plane,
+            // not two projected ground-plane yaw vectors. The latter can
+            // appear collinear when viewed with a shallow or rolled camera.
+            // Preserve the established Tavern behavior.
+            let movement = if tavern {
                 let az = dyn_get_object(api, camp, hash(api, "camera"), "camera")
                     .filter(|o| unsafe { (*(*(*o)).t).kind } == 15)
                     .map(|o| unsafe { (api.dyn_getd)(o, hash(api, "angleZ")) })
@@ -3252,17 +3282,23 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
                 let angle = az.map(|a| a + std::f64::consts::PI)
                     .unwrap_or_else(|| delta[1].atan2(delta[0]) - std::f64::consts::FRAC_PI_2);
                 let (sin, cos) = angle.sin_cos();
-                (x * cos - y * sin, x * sin + y * cos)
+                [x * cos - y * sin, x * sin + y * cos, z]
+            } else if let Some((right, up)) = camp_screen_basis(api, camera, delta) {
+                if (x != 0.0 || y != 0.0) && !CAMP_SCREEN_BASIS_LOGGED.swap(true, Ordering::Relaxed) {
+                    log_line(&format!("Camp screen pan: right={right:?} up={up:?} camera_delta={delta:?}"));
+                }
+                std::array::from_fn(|i| x * right[i] - y * up[i] + if i == 2 { z } else { 0.0 })
             } else {
-                let yaw = delta[1].atan2(delta[0]);
-                let (sin, cos) = yaw.sin_cos();
-                (-x * sin + y * cos, x * cos + y * sin)
+                if (x != 0.0 || y != 0.0) && !CAMP_SCREEN_BASIS_FAILED.swap(true, Ordering::Relaxed) {
+                    log_line("Camp screen pan: camera basis unavailable; leaving XY unchanged");
+                }
+                [0.0, 0.0, z]
             };
             let norm = (x*x + y*y + z*z).sqrt().max(1.0);
             let rate = (distance * state.log_zoom.exp() * CAMERA_ANGULAR_RATE).clamp(0.05, 40.0) * dt / norm;
-            state.pan[0] = (state.pan[0] + dx * rate).clamp(-100.0, 100.0);
-            state.pan[1] = (state.pan[1] + dy * rate).clamp(-100.0, 100.0);
-            state.pan[2] = (state.pan[2] + z * rate).clamp(-CAMERA_HEIGHT_LIMIT, CAMERA_HEIGHT_LIMIT);
+            state.pan[0] = (state.pan[0] + movement[0] * rate).clamp(-100.0, 100.0);
+            state.pan[1] = (state.pan[1] + movement[1] * rate).clamp(-100.0, 100.0);
+            state.pan[2] = (state.pan[2] + movement[2] * rate).clamp(-CAMERA_HEIGHT_LIMIT, CAMERA_HEIGHT_LIMIT);
         }
     }
     if state.log_zoom != 0.0 || state.pan != [0.0; 3] {
