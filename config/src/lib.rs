@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_BASENAME: &str = "hideui.toml";
-pub const DEFAULT_HOTKEY_NAME: &str = "F10";
+pub const DEFAULT_HOTKEY_NAME: &str = "F9";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HotkeyConfig {
@@ -33,7 +33,7 @@ pub fn config_path(binary_dir: &Path) -> PathBuf {
 pub fn default_hotkey() -> HotkeyConfig {
     HotkeyConfig {
         key_name: DEFAULT_HOTKEY_NAME.to_string(),
-        virtual_key: 0x79,
+        virtual_key: 0x78,
     }
 }
 
@@ -41,7 +41,7 @@ pub fn default_config_text() -> &'static str {
     "# Wartales-HideUI configuration\n\
      # Supported keys: F1-F24, A-Z, 0-9, Home, End, Insert, Delete,\n\
      # PageUp, PageDown, Space, Tab, Escape.\n\
-     hotkey = \"F10\"\n"
+     hotkey = \"F9\"\n"
 }
 
 fn parse_config(text: &str) -> Result<HotkeyConfig, String> {
