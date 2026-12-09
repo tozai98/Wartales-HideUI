@@ -10,7 +10,7 @@ Unofficial community modification; not affiliated with Shiro Games.
 3. Back up any existing dinput8.dll outside the game folder. This mod replaces that DLL; other mods using the same filename may be incompatible.
 4. Extract dinput8.dll from this ZIP into the folder containing the game executable.
 5. Launch Wartales normally. No Rust, Visual Studio, or other build tools are required.
-6. Press F9 to toggle the UI, including on the main menu.
+6. Press F10 to toggle the UI, including on the main menu.
 
 CAMERA CONTROLS (in the game world, while UI is hidden)
 F8 — toggle Fog of War
@@ -23,7 +23,9 @@ Numpad + / - — zoom
 Numpad 0 — stop camera travel, retaining the current view
 Numpad 5 — restore the camera snapshot captured when HideUI was enabled
 
-Enable Num Lock if needed. The first launch creates hideui.toml beside the DLL if absent; an existing file can be kept. F9 is the default configured UI hotkey. When upgrading, manually change the old hotkey = "F10" entry to hotkey = "F9" so F10 remains available for the game's bug report menu.
+Enable Num Lock if needed. The first launch creates hideui.toml beside the DLL if absent; an existing file can be kept. F10 is the default configured UI hotkey. If you previously configured F9, set hotkey = "F10" in hideui.toml.
+
+IMPORTANT: Since the Fardensa update, the game uses F10 for the Bug Report menu. Rebind the Bug Report function to a different key in the in-game controls settings to avoid a conflict with Photo Mode.
 
 UNINSTALLATION / TROUBLESHOOTING
 Close the game and remove this dinput8.dll, or restore your previous backed-up DLL. If there are issues, report the game version, steps to reproduce and logs/wartales_hideui.log to the fork's Issues page. Some DLC UI elements may not be supported. Game updates may break runtime hooks.
