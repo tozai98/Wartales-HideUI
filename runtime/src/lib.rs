@@ -458,7 +458,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa fog-isolation (F10 default)");
+    log_line("worker thread started | Photo Mode Fardensa tile-branch test (F10 default)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -562,6 +562,7 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                         LAST_HOTKEY_MS.store(now_ms, Ordering::Relaxed);
                         let requested = !REQUESTED_HIDDEN.load(Ordering::Relaxed);
                         if !requested {
+                            restore_tile_branch_patch();
                             VISUAL_FOG_DISABLED.store(false, Ordering::Release);
                         }
                         REQUESTED_HIDDEN.store(requested, Ordering::Relaxed);
@@ -3822,6 +3823,7 @@ type FogScreenFn = unsafe extern "system" fn(*mut VDynamic);
 type FogBitmapFn = unsafe extern "system" fn(*mut VDynamic, *mut VDynamic);
 fn toggle_visual_fog(api: &HashLinkApi) {
     if VISUAL_FOG_DISABLED.load(Ordering::Acquire) {
+        restore_tile_branch_patch();
         VISUAL_FOG_DISABLED.store(false, Ordering::Release);
         log_line("F8: normal fog drawing restored");
         return;
@@ -3830,9 +3832,12 @@ fn toggle_visual_fog(api: &HashLinkApi) {
     let map = ensure_fog_bitmap_draw(api);
     if let Err(err) = &screen { log_line(&format!("F8 world fog hook: {err}")); }
     if let Err(err) = &map { log_line(&format!("F8 map fog hook: {err}")); }
-    // Diagnostic build: leave the vanilla map bounds and tile loading
-    // completely untouched to isolate the crash when opening the map.
-    log_line("F8 diagnostic: full-map init/update hooks disabled; fog filters only");
+    // No MiniMap entry hooks and no writes to the persistent fowBounds.
+    if map.is_ok() {
+        if let Err(err) = enable_tile_branch_patch(api) {
+            log_line(&format!("F8 tile loading unchanged: {err}"));
+        }
+    }
     if screen.is_ok() || map.is_ok() {
         FOG_SCREEN_SEEN.store(false, Ordering::Relaxed);
         FOG_MAP_SEEN.store(false, Ordering::Relaxed);
@@ -3842,6 +3847,173 @@ fn toggle_visual_fog(api: &HashLinkApi) {
         log_line("F8: no fog hooks installed; game unchanged");
     }
 }
+// Fardensa HLB7 MiniMap.init bytecode: the first three comparisons
+// branch to the skip-tile block (1441); the fourth branches to the
+// normal texture-loading block (1442). Use the JIT's opcode map rather
+// than a guessed native offset. Reject any unexpected native layout.
+struct TileBranchPatch {
+    address: usize,
+    before: Vec<u8>,
+    after: Vec<u8>,
+}
+static TILE_BRANCH_PATCH: OnceLock<Mutex<Option<TileBranchPatch>>> = OnceLock::new();
+
+fn prepare_tile_branch_patch(api: &HashLinkApi) -> Result<TileBranchPatch, String> {
+    let runtime = find_runtime_context(api)?;
+    let site = find_method_site_from_metadata(&runtime, "ui.win.MiniMap", "init")
+        .ok_or("MiniMap.init metadata not found")?;
+    let regions = collect_regions();
+    let code = CodeMetadata::read(&regions, runtime.code).ok_or("invalid code metadata")?;
+    // CodeMetadata::read already validates the exact uploaded HLB7 build.
+    if code.version != 7 { return Err("tile branch test requires the validated Fardensa build".into()); }
+    let indices = read_usize_if_readable(&regions, runtime.module + HL_MODULE_FUNCTIONS_INDEXES_OFFSET)
+        .ok_or("missing function indices")?;
+    let mi = read_i32_if_readable(&regions, indices + 17588*4).ok_or("missing MiniMap function index")?;
+    if mi < 0 || mi as usize >= code.nfunctions { return Err("invalid MiniMap metadata index".into()); }
+    let f = unsafe { &*(code.functions as *const HlFunctionV7).add(mi as usize) };
+    if f.findex != 17588 || f.nops != 2309 || f.nregs != 182 {
+        return Err("unexpected MiniMap.init bytecode layout".into());
+    }
+    let jit = read_usize_if_readable(&regions, runtime.module + 0x30).ok_or("missing JIT base")?;
+    let jit_len = read_i32_if_readable(&regions, runtime.module + 8).ok_or("missing JIT size")?;
+    let debug = read_usize_if_readable(&regions, runtime.module + 0x40).ok_or("missing JIT debug table")?;
+    if debug == 0 || jit == 0 || jit_len <= 0 { return Err("JIT debug offsets unavailable".into()); }
+    // hl_debug_infos: offsets, vars, start, vars_size, large.
+    let d = debug.checked_add((mi as usize)*32).ok_or("debug address overflow")?;
+    if !is_range_readable(&regions, d, 32) { return Err("MiniMap JIT debug record unreadable".into()); }
+    let offsets = read_usize_if_readable(&regions, d).ok_or("missing opcode offsets")?;
+    let start = read_i32_if_readable(&regions, d+16).ok_or("missing function offset")?;
+    let large = unsafe { *((d+24) as *const u8) };
+    if start < 0 || large > 1 || jit.checked_add(start as usize) != Some(site.start) {
+        return Err("JIT debug record does not match MiniMap entry".into());
+    }
+    let stride = if large == 1 { 4 } else { 2 };
+    if offsets == 0 || !is_range_readable(&regions, offsets, (f.nops as usize+1)*stride) {
+        return Err("opcode offset array unreadable".into());
+    }
+    let at = |i: usize| -> Result<usize, String> {
+        let p = offsets + i*stride;
+        let off = if stride == 4 { (unsafe { std::ptr::read_unaligned(p as *const u32) }) as usize }
+                  else { (unsafe { std::ptr::read_unaligned(p as *const u16) }) as usize };
+        if (start as usize).checked_add(off).map_or(true, |v| v >= jit_len as usize) {
+            return Err("opcode outside JIT code".into());
+        }
+        site.start.checked_add(off).ok_or_else(|| "opcode address overflow".into())
+    };
+    let skip = at(1441)?;
+    let load = at(1442)?;
+    let loop_start = at(1412)?;
+    let begin = at(1434)?;
+    let end = at(1441)?;
+    if !(loop_start < begin && begin < end && end <= load) || end-begin > 1024
+        || !is_range_readable(&regions, begin, end-begin) {
+        return Err("unexpected tile comparison range".into());
+    }
+    let before = unsafe { slice::from_raw_parts(begin as *const u8, end-begin) }.to_vec();
+    let mut after = before.clone();
+    for op in [1434usize, 1436, 1438, 1440] {
+        let a = at(op)?;
+        let b = at(op+1)?;
+        if a < begin || b > end || a >= b || b-a > 128 {
+            return Err(format!("invalid native range for tile comparison {op}"));
+        }
+        let bytes = &before[a-begin..b-begin];
+        let mut decoder = Decoder::with_ip(64, bytes, a as u64, DecoderOptions::NONE);
+        let mut found = 0;
+        while decoder.can_decode() {
+            let ins = decoder.decode();
+            if ins.is_invalid() { return Err(format!("invalid instruction in comparison {op}")); }
+            if ins.flow_control() == iced_x86::FlowControl::Next { continue; }
+            if ins.flow_control() != iced_x86::FlowControl::ConditionalBranch {
+                return Err(format!("unexpected control flow in comparison {op}"));
+            }
+            let target = ins.near_branch_target() as usize;
+            let pos = ins.ip() as usize - begin;
+            let len = ins.len();
+            let short = len == 2 && (0x70..=0x7f).contains(&before[pos]);
+            let near = len == 6 && before[pos] == 0x0f && (0x80..=0x8f).contains(&before[pos+1]);
+            if !short && !near { return Err(format!("unsupported branch encoding at {op}")); }
+            if op != 1440 {
+                if !((skip < load && target == skip) || target == loop_start) {
+                    return Err(format!("tile skip target mismatch at {op}: {target:#x}"));
+                }
+                after[pos..pos+len].fill(0x90);
+            } else if target == load {
+                // Force the existing successful path, leaving the original
+                // register allocation and all load/exception code intact.
+                if short {
+                    after[pos] = 0xeb;
+                } else {
+                    let rel = i32::try_from(target as i64 - (ins.ip() as i64+5))
+                        .map_err(|_| "tile branch displacement out of range")?;
+                    after[pos] = 0xe9;
+                    after[pos+1..pos+5].copy_from_slice(&rel.to_le_bytes());
+                    after[pos+5] = 0x90;
+                }
+            } else if (target == loop_start || (skip < load && target == skip))
+                && ins.next_ip() as usize == load {
+                after[pos..pos+len].fill(0x90);
+            } else {
+                return Err(format!("tile load branch target mismatch at {op}: {target:#x}"));
+            }
+            found += 1;
+        }
+        if found != 1 { return Err(format!("expected one conditional branch at opcode {op}, got {found}")); }
+    }
+    Ok(TileBranchPatch { address: begin, before, after })
+}
+
+// Change only the validated comparison bytes, on the hotkey worker.
+// No detour/trampoline is inserted in the map functions. No game-state
+// objects, fog bytes, or exploration bounds are written.
+fn write_tile_branch_bytes(address: usize, expected: &[u8], replacement: &[u8]) -> Result<(), String> {
+    if expected.is_empty() || expected.len() != replacement.len() { return Err("invalid patch length".into()); }
+    let regions = collect_regions();
+    if !is_range_readable(&regions,address,expected.len()) { return Err("map code unreadable".into()); }
+    let suspended = suspend_other_threads()?;
+    // Do not allocate or log while peers are suspended.
+    let result: Result<(), &str> = (|| {
+        let current = unsafe { slice::from_raw_parts(address as *const u8, expected.len()) };
+        if current != expected { return Err("map code changed before patch"); }
+        let mut old = 0u32;
+        if unsafe { VirtualProtect(address as *const c_void, expected.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+            return Err("cannot change map code protection");
+        }
+        unsafe {
+            copy_nonoverlapping(replacement.as_ptr(), address as *mut u8, replacement.len());
+            FlushInstructionCache(GetCurrentProcess(), address as *const c_void, replacement.len());
+            let mut ignored = 0u32;
+            VirtualProtect(address as *const c_void, replacement.len(), old, &mut ignored);
+        }
+        Ok(())
+    })();
+    resume_threads(&suspended);
+    result.map_err(str::to_owned)
+}
+
+fn enable_tile_branch_patch(api: &HashLinkApi) -> Result<(), String> {
+    let mut active = TILE_BRANCH_PATCH.get_or_init(|| Mutex::new(None)).lock()
+        .map_err(|_| "tile patch lock failed")?;
+    if active.is_some() { return Ok(()); }
+    let patch = prepare_tile_branch_patch(api)?;
+    write_tile_branch_bytes(patch.address, &patch.before, &patch.after)?;
+    *active = Some(patch);
+    log_line("F8: validated tile comparison bypass enabled (no bounds writes)");
+    Ok(())
+}
+fn restore_tile_branch_patch() {
+    let Some(lock) = TILE_BRANCH_PATCH.get() else { return; };
+    let Ok(mut active) = lock.lock() else { return; };
+    let Some(patch) = active.as_ref() else { return; };
+    match write_tile_branch_bytes(patch.address, &patch.after, &patch.before) {
+        Ok(()) => {
+            *active = None;
+            log_line("F8: original tile comparisons restored; reopen map");
+        }
+        Err(err) => log_line(&format!("F8: could not restore tile comparisons: {err}; restart game")),
+    }
+}
+
 fn ensure_fog_screen_render(api: &HashLinkApi) -> Result<(), String> {
     if ORIGINAL_FOG_SCREEN_RENDER.load(Ordering::Acquire) != 0 { return Ok(()); }
     let runtime = find_runtime_context(api)?;
