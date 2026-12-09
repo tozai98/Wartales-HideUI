@@ -65,8 +65,6 @@ const TYPE_KIND_OBJ: i32 = 11;
 const TYPE_KIND_STRUCT: i32 = 21;
 const PATCH_JUMP_SIZE: usize = 12;
 const SYMBOL_BUFFER_LEN: usize = 512;
-const GAME_UPDATE_SYMBOL: &str = "Game.update(";
-const HL_CODE_VERSION_OFFSET: usize = 0x00;
 const MAIN_CONTEXT_CODE_OFFSET: usize = 0x08;
 const MAIN_CONTEXT_MODULE_OFFSET: usize = 0x10;
 const HL_MODULE_FUNCTIONS_PTRS_OFFSET: usize = 0x20;
@@ -89,6 +87,7 @@ static ORIGINAL_FIEF_CITY_WORLD_UPDATE: AtomicIsize = AtomicIsize::new(0);
 static CITY_WORLD_HIDDEN_OBJECT: AtomicUsize = AtomicUsize::new(0);
 static FIEF_CITY_WORLD_HIDDEN_OBJECT: AtomicUsize = AtomicUsize::new(0);
 static DETOUR_INSTALLED: AtomicBool = AtomicBool::new(false);
+static NEW_HASHLINK_RUNTIME: AtomicBool = AtomicBool::new(false);
 static PENDING_TOGGLE: AtomicBool = AtomicBool::new(false);
 static UI_HIDDEN: AtomicBool = AtomicBool::new(false);
 static REQUESTED_HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -1653,12 +1652,33 @@ fn static_type_name_matches(actual: &str, expected: &str) -> bool {
 }
 
 fn install_detour(target: usize, detour: *const c_void) -> Result<usize, String> {
-    let patch_len = decode_patch_len(target)?;
+    let modern = NEW_HASHLINK_RUNTIME.load(Ordering::Acquire);
+    let patch_len = if modern {
+        // A new JIT can emit different prologues. Do not copy branches or
+        // RIP-relative instructions verbatim into an unrelated allocation.
+        let regions = collect_regions();
+        if !is_range_readable(&regions, target, 64) {
+            return Err("HLB7 hook entry is not readable".to_string());
+        }
+        let bytes = unsafe { slice::from_raw_parts(target as *const u8, 64) };
+        let mut decoder = Decoder::with_ip(64, bytes, target as u64, DecoderOptions::NONE);
+        let mut len = 0;
+        while len < PATCH_JUMP_SIZE && decoder.can_decode() {
+            let ins = decoder.decode();
+            if ins.is_invalid() || ins.is_ip_rel_memory_operand() ||
+                ins.flow_control() != iced_x86::FlowControl::Next {
+                return Err(format!("HLB7 hook refused non-relocatable prologue at {:p}", target as *const u8));
+            }
+            len += ins.len();
+        }
+        if len < PATCH_JUMP_SIZE { return Err("HLB7 hook entry too short".to_string()); }
+        len
+    } else { decode_patch_len(target)? };
     log_line(&format!(
         "decoded patch length={} at {:p}",
         patch_len, target as *const u8
     ));
-    let trampoline_size = patch_len + PATCH_JUMP_SIZE;
+    let trampoline_size = patch_len + if modern { 14 } else { PATCH_JUMP_SIZE };
     let trampoline = unsafe {
         VirtualAlloc(
             null_mut(),
@@ -1678,10 +1698,16 @@ fn install_detour(target: usize, detour: *const c_void) -> Result<usize, String>
 
     unsafe {
         copy_nonoverlapping(target as *const u8, trampoline, patch_len);
-        write_abs_jump(
-            trampoline.add(patch_len),
-            (target + patch_len) as *const c_void,
-        );
+        if modern {
+            // RIP-indirect jump back preserves registers modified by the
+            // original prologue, including RAX.
+            let tail = trampoline.add(patch_len);
+            copy_nonoverlapping([0xFFu8, 0x25, 0, 0, 0, 0].as_ptr(), tail, 6);
+            std::ptr::write_unaligned(tail.add(6) as *mut u64, (target + patch_len) as u64);
+            FlushInstructionCache(GetCurrentProcess(), trampoline as *const c_void, trampoline_size);
+        } else {
+            write_abs_jump(trampoline.add(patch_len), (target + patch_len) as *const c_void);
+        }
     }
 
     let suspended = suspend_other_threads()?;
@@ -1757,7 +1783,7 @@ fn patch_code(target: *mut u8, patch_len: usize, detour: *const c_void) -> Resul
 unsafe fn write_abs_jump(target: *mut u8, destination: *const c_void) {
     *target.add(0) = 0x48;
     *target.add(1) = 0xB8;
-    *(target.add(2) as *mut u64) = destination as usize as u64;
+    std::ptr::write_unaligned(target.add(2) as *mut u64, destination as usize as u64);
     *target.add(10) = 0xFF;
     *target.add(11) = 0xE0;
 }
@@ -1876,6 +1902,7 @@ fn validate_runtime_context(
     let functions_ptrs = read_usize_if_readable(regions, module.checked_add(HL_MODULE_FUNCTIONS_PTRS_OFFSET)?)?;
     let table_len = metadata.nfunctions.checked_add(metadata.nnatives)?;
     if !is_range_readable(regions, functions_ptrs, table_len.checked_mul(size_of::<usize>())?) { return None; }
+    NEW_HASHLINK_RUNTIME.store(metadata.version == 7, Ordering::Release);
     log_line(&format!("validated HashLink bytecode version {} ({} functions)", metadata.version, metadata.nfunctions));
 
     Some(RuntimeContext {
