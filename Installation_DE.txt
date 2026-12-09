@@ -10,7 +10,7 @@ Inoffizieller Community-Mod; keine Verbindung zu Shiro Games.
 3. Eine vorhandene dinput8.dll außerhalb des Spielordners sichern. Dieser Mod ersetzt die DLL; andere Mods mit demselben Dateinamen können inkompatibel sein.
 4. Die dinput8.dll aus diesem ZIP in den Ordner mit der ausführbaren Spieldatei entpacken.
 5. Wartales normal starten. Rust, Visual Studio oder andere Build-Werkzeuge sind nicht erforderlich.
-6. F9 drücken, um die Benutzeroberfläche ein- und auszublenden, auch im Hauptmenü.
+6. F10 drücken, um die Benutzeroberfläche ein- und auszublenden, auch im Hauptmenü.
 
 KAMERASTEUERUNG (in der Spielwelt bei ausgeblendeter UI)
 F8 — Fog of War ein-/ausblenden
@@ -23,7 +23,9 @@ Num + / - — Zoom
 Num 0 — Kamerabewegungen stoppen, aktuelle Perspektive beibehalten
 Num 5 — beim Aktivieren von HideUI gespeicherte Kameraperspektive wiederherstellen
 
-Bei Bedarf Num Lock aktivieren. Beim ersten Start wird hideui.toml neben der DLL erstellt, sofern sie fehlt; eine vorhandene Konfiguration kann erhalten bleiben. F9 ist die standardmäßig eingestellte UI-Taste. Bei einem Update den alten Eintrag hotkey = "F10" manuell auf hotkey = "F9" ändern, damit F10 für das Bug-Report-Menü des Spiels frei bleibt.
+Bei Bedarf Num Lock aktivieren. Beim ersten Start wird hideui.toml neben der DLL erstellt, sofern sie fehlt; eine vorhandene Konfiguration kann erhalten bleiben. F10 ist die standardmäßig eingestellte UI-Taste. Falls zuvor F9 eingestellt wurde, den Eintrag in hideui.toml auf hotkey = "F10" ändern.
+
+WICHTIG: Seit dem Fardensa-Update verwendet das Spiel F10 für das Bug-Report-Menü. Weise der Bug-Report-Funktion in den Spieloptionen eine andere Taste zu, um einen Konflikt mit Photo Mode zu vermeiden.
 
 DEINSTALLATION / FEHLERBEHEBUNG
 Das Spiel beenden und diese dinput8.dll entfernen oder die zuvor gesicherte DLL wiederherstellen. Bei Problemen bitte Spielversion, Schritte zur Reproduktion und logs/wartales_hideui.log im Issues-Bereich des Forks melden. Manche DLC-Oberflächen werden möglicherweise nicht unterstützt. Spielupdates können die Runtime-Hooks beeinträchtigen.
