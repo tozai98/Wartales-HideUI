@@ -25,7 +25,7 @@ hotkey to hide the normal UI in-game and on the title screen.
 
 | Key | Action |
 | --- | --- |
-| F9 | Toggle UI in-game and on the title screen |
+| F10 | Toggle UI in-game and on the title screen |
 | F8 | Toggle Fog of War |
 | Page Up / Down | Raise / lower camera |
 | F2 | Toggle camera follow-player mode (freecam) |
@@ -52,10 +52,10 @@ you want a different key.
 Example:
 
 ```toml
-hotkey = "F9"
+hotkey = "F10"
 ```
 
-Existing installations keep their configuration. Change an old `hotkey = "F10"` to `"F9"` manually to leave F10 available for the game’s bug report menu.
+**Important (Fardensa and later):** Rebind the game's Bug Report hotkey to a different key in the in-game controls settings to avoid a conflict with Photo Mode. Existing configurations are preserved; if you previously changed Photo Mode to F9, set `hotkey = "F10"` in `hideui.toml`.
 
 Supported keys:
 
