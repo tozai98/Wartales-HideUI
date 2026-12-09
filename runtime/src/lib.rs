@@ -458,7 +458,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa tile and grid zoom test 2 (F10 default)");
+    log_line("worker thread started | Photo Mode Fardensa native grid zoom test (F10 default)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -3163,22 +3163,16 @@ struct CampApplied {
     written_target: [f64; 3],
 }
 #[derive(Clone, Copy)]
-struct CampZoomApplied {
-    camera: usize,
-    base: f64,
-    written: f64,
-}
-#[derive(Clone, Copy)]
 struct CampCameraState {
     camp: usize,
     pan: [f64; 3],
     log_zoom: f64,
     applied: Option<CampApplied>,
-    optical: Option<CampZoomApplied>,
+    zoom_base_distance: Option<f64>,
 }
 impl Default for CampCameraState {
     fn default() -> Self {
-        Self { camp: 0, pan: [0.0; 3], log_zoom: 0.0, applied: None, optical: None }
+        Self { camp: 0, pan: [0.0; 3], log_zoom: 0.0, applied: None, zoom_base_distance: None }
     }
 }
 thread_local! {
@@ -3248,21 +3242,79 @@ fn undo_camp_camera(api: &HashLinkApi, camp: *mut VDynamic, applied: CampApplied
     }
     if changed { refresh_height_camera(camera); }
 }
-fn camp_optical_zoom_key(api: &HashLinkApi, camera: *mut VDynamic) -> Option<i32> {
-    let key = hash(api, "zoom");
-    let ty = lookup_field_type(unsafe { (*camera).t }, key, "zoom")?;
+// HLB7 GridGameMode.update (60762) subtracts 0.1 * the world's
+// zoomTravellingSpeed from currentDist. updateDrag (60769) uses that
+// distance only when zoomTravellingSpeed != 0 or the vanilla freeCam
+// preference is set. Otherwise it uses a fixed tuning constant.
+// Supply the desired distance and a nonzero, numerically negligible
+// speed only while this grid camera is being updated. Restore all
+// controller fields immediately afterwards; no admin or freeCam flags.
+struct GridZoomScope {
+    api: &'static HashLinkApi,
+    mode: *mut VDynamic,
+    world: *mut VDynamic,
+    current_key: i32,
+    target_key: i32,
+    speed_key: i32,
+    old_current: f64,
+    old_target: f64,
+    old_speed: f64,
+}
+impl Drop for GridZoomScope {
+    fn drop(&mut self) {
+        write_number_field(self.api,self.mode,self.current_key,self.old_current);
+        write_number_field(self.api,self.mode,self.target_key,self.old_target);
+        write_number_field(self.api,self.world,self.speed_key,self.old_speed);
+    }
+}
+fn grid_zoom_float_key(api: &HashLinkApi, owner: *mut VDynamic, name: &str) -> Option<i32> {
+    let key = hash(api,name);
+    let ty = lookup_field_type(unsafe { (*owner).t },key,name)?;
     if unsafe { (*ty).kind } != 6 { return None; }
     Some(key)
 }
-fn undo_camp_optical_zoom(api: &HashLinkApi, camp: *mut VDynamic, applied: CampZoomApplied) {
-    let Some((camera, _, _, _)) = scene_camera_vectors(api, camp) else { return; };
-    if camera as usize != applied.camera { return; }
-    let Some(key) = camp_optical_zoom_key(api,camera) else { return; };
-    let current = unsafe { (api.dyn_getd)(camera,key) };
-    if (current-applied.written).abs() < 0.00001 {
-        write_number_field(api,camera,key,applied.base);
-        refresh_height_camera(camera);
+static GRID_ZOOM_FAILED: AtomicBool = AtomicBool::new(false);
+static GRID_ZOOM_CAMP_LOGGED: AtomicBool = AtomicBool::new(false);
+static GRID_ZOOM_TAVERN_LOGGED: AtomicBool = AtomicBool::new(false);
+fn grid_zoom_scope(api: &'static HashLinkApi, mode: *mut VDynamic, state: &mut CampCameraState, dt: f64) -> Option<GridZoomScope> {
+    if !hidden_active() || !REQUESTED_HIDDEN.load(Ordering::Relaxed) || key_held(VK_NUMPAD5) { return None; }
+    let zoom = if key_held(VK_NUMPAD0) { 0.0 } else { held_axis(VK_NUMPAD_ADD,VK_NUMPAD_SUBTRACT) };
+    if zoom == 0.0 && state.zoom_base_distance.is_none() { return None; }
+    let game = dyn_get_object(api,mode,hash(api,"game"),"game")?;
+    let world = dyn_get_object(api,game,hash(api,"world"),"world")?;
+    if !type_inherits_named(unsafe { (*world).t },"world.World") { return None; }
+    let current_key = grid_zoom_float_key(api,mode,"currentDist")?;
+    let target_key = grid_zoom_float_key(api,mode,"targetDist")?;
+    let speed_key = grid_zoom_float_key(api,world,"zoomTravellingSpeed")?;
+    let old_current = unsafe { (api.dyn_getd)(mode,current_key) };
+    let old_target = unsafe { (api.dyn_getd)(mode,target_key) };
+    let old_speed = unsafe { (api.dyn_getd)(world,speed_key) };
+    if ![old_current,old_target,old_speed].iter().all(|v| v.is_finite()) { return None; }
+    let base = if let Some(base) = state.zoom_base_distance { base } else {
+        let (_,pos,target,_) = scene_camera_vectors(api,mode)?;
+        let keys = camp_vector_keys(api,pos,target)?;
+        let p = camp_read_vector(api,pos,keys);
+        let t = camp_read_vector(api,target,keys);
+        let base = p.into_iter().zip(t).map(|(p,t)| (p-t)*(p-t)).sum::<f64>().sqrt();
+        if !base.is_finite() || !(0.1..=10000.0).contains(&base) { return None; }
+        state.zoom_base_distance = Some(base);
+        base
+    };
+    if dt.is_finite() && dt > 0.0 {
+        state.log_zoom = (state.log_zoom - zoom*CAMERA_ANGULAR_RATE*dt.min(0.1))
+            .clamp(-2.302585092994046,1.6094379124341003);
     }
+    let distance = (base*state.log_zoom.exp()).clamp(0.1,10000.0);
+    let scope = GridZoomScope { api,mode,world,current_key,target_key,speed_key,old_current,old_target,old_speed };
+    write_number_field(api,mode,current_key,distance);
+    write_number_field(api,mode,target_key,distance);
+    write_number_field(api,world,speed_key,f64::EPSILON);
+    let tavern = type_inherits_named(unsafe { (*mode).t },"world.tavern.TavernMode");
+    let logged = if tavern { &GRID_ZOOM_TAVERN_LOGGED } else { &GRID_ZOOM_CAMP_LOGGED };
+    if !logged.swap(true,Ordering::Relaxed) {
+        log_line(&format!("grid native zoom active: tavern={tavern} direction={zoom} dt={dt} base={base} distance={distance}"));
+    }
+    Some(scope)
 }
 fn reset_camp_camera(game: *mut VDynamic) {
     let state = CAMP_CAMERA.with(|slot| slot.replace(CampCameraState::default()));
@@ -3270,7 +3322,6 @@ fn reset_camp_camera(game: *mut VDynamic) {
     if let Some(camp) = active_camp(api, game) {
         if camp as usize == state.camp {
             if let Some(applied) = state.applied { undo_camp_camera(api, camp, applied); }
-            if let Some(applied) = state.optical { undo_camp_optical_zoom(api, camp, applied); }
         }
     }
 }
@@ -3367,8 +3418,14 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
         return;
     };
     if let Some(applied) = state.applied.take() { undo_camp_camera(api, camp, applied); }
-    if let Some(applied) = state.optical.take() { undo_camp_optical_zoom(api, camp, applied); }
+    let zoom_requested = held_axis(VK_NUMPAD_ADD,VK_NUMPAD_SUBTRACT) != 0.0;
+    let zoom_scope = grid_zoom_scope(api,camp,&mut state,dt);
+    if zoom_requested && hidden_active() && REQUESTED_HIDDEN.load(Ordering::Relaxed)
+        && zoom_scope.is_none() && !GRID_ZOOM_FAILED.swap(true,Ordering::Relaxed) {
+        log_line("grid native zoom unavailable: required typed mode/world/camera fields not resolved");
+    }
     unsafe { original(camp, dt); }
+    drop(zoom_scope);
     if !hidden_active() || !REQUESTED_HIDDEN.load(Ordering::Relaxed) || key_held(VK_NUMPAD5) {
         return;
     }
@@ -3394,16 +3451,6 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
     }
     if !key_held(VK_NUMPAD0) && dt.is_finite() && dt > 0.0 {
         let dt = dt.min(0.1);
-        let zoom = held_axis(VK_NUMPAD_ADD, VK_NUMPAD_SUBTRACT);
-        // Use the camera's native optical zoom (makeFrustumMatrix reads
-        // h3d.Camera.zoom), rather than changing the orbit distance that
-        // the grid-mode camera controller can overwrite later.
-        let was_zoom = state.log_zoom;
-        state.log_zoom = (state.log_zoom - zoom * 0.65 * dt)
-            .clamp(-2.302585092994046, 1.6094379124341003);
-        if zoom != 0.0 && was_zoom == 0.0 {
-            log_line(&format!("grid optical zoom key: tavern={tavern} direction={zoom} dt={dt}"));
-        }
         let x = held_axis(VK_NUMPAD6, VK_NUMPAD4);
         let y = held_axis(VK_NUMPAD2, VK_NUMPAD8);
         // Both CampMode and TavernMode use this persistent XYZ offset.
@@ -3439,7 +3486,7 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
                 }
             };
             let norm = (x*x + y*y + z*z).sqrt().max(1.0);
-            let rate = (distance * state.log_zoom.exp() * CAMERA_ANGULAR_RATE).clamp(0.05, 40.0) * dt / norm;
+            let rate = (distance * CAMERA_ANGULAR_RATE).clamp(0.05, 40.0) * dt / norm;
             state.pan[0] = (state.pan[0] + movement[0] * rate).clamp(-100.0, 100.0);
             state.pan[1] = (state.pan[1] + movement[1] * rate).clamp(-100.0, 100.0);
             state.pan[2] = (state.pan[2] + movement[2] * rate).clamp(-CAMERA_HEIGHT_LIMIT, CAMERA_HEIGHT_LIMIT);
@@ -3455,17 +3502,6 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
             pos: pos as usize, target: target as usize,
             base_pos: p, base_target: t, written_pos: pos_out, written_target: target_out,
         });
-    }
-    if state.log_zoom != 0.0 {
-        if let Some(key) = camp_optical_zoom_key(api,camera) {
-            let base = unsafe { (api.dyn_getd)(camera,key) };
-            if base.is_finite() && base > 0.0001 {
-                let written = (base * (-state.log_zoom).exp()).clamp(0.05, 20.0);
-                write_number_field(api,camera,key,written);
-                refresh_height_camera(camera);
-                state.optical = Some(CampZoomApplied { camera: camera as usize, base, written });
-            }
-        }
     }
     CAMP_CAMERA.with(|slot| slot.set(state));
 }
