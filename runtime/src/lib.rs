@@ -458,7 +458,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa context-fix 3 (F10 default)");
+    log_line("worker thread started | Photo Mode Fardensa fog-isolation (F10 default)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -3830,11 +3830,9 @@ fn toggle_visual_fog(api: &HashLinkApi) {
     let map = ensure_fog_bitmap_draw(api);
     if let Err(err) = &screen { log_line(&format!("F8 world fog hook: {err}")); }
     if let Err(err) = &map { log_line(&format!("F8 map fog hook: {err}")); }
-    if map.is_ok() {
-        if let Err(err) = ensure_full_map_hooks(api) {
-            log_line(&format!("F8 full map hook: {err}"));
-        }
-    }
+    // Diagnostic build: leave the vanilla map bounds and tile loading
+    // completely untouched to isolate the crash when opening the map.
+    log_line("F8 diagnostic: full-map init/update hooks disabled; fog filters only");
     if screen.is_ok() || map.is_ok() {
         FOG_SCREEN_SEEN.store(false, Ordering::Relaxed);
         FOG_MAP_SEEN.store(false, Ordering::Relaxed);
