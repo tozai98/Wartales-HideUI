@@ -18,7 +18,7 @@ use wartales_hideui_config::load_or_create as load_config;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, HINSTANCE, HMODULE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, ReadProcessMemory};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
@@ -88,6 +88,7 @@ static CITY_WORLD_HIDDEN_OBJECT: AtomicUsize = AtomicUsize::new(0);
 static FIEF_CITY_WORLD_HIDDEN_OBJECT: AtomicUsize = AtomicUsize::new(0);
 static DETOUR_INSTALLED: AtomicBool = AtomicBool::new(false);
 static NEW_HASHLINK_RUNTIME: AtomicBool = AtomicBool::new(false);
+static VALIDATED_RUNTIME: OnceLock<RuntimeContext> = OnceLock::new();
 static PENDING_TOGGLE: AtomicBool = AtomicBool::new(false);
 static UI_HIDDEN: AtomicBool = AtomicBool::new(false);
 static REQUESTED_HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -457,7 +458,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started");
+    log_line("worker thread started | Photo Mode Fardensa context-fix 3");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -1838,92 +1839,125 @@ fn resume_threads(handles: &[HANDLE]) {
     }
 }
 
-fn find_runtime_context(api: &HashLinkApi) -> Result<RuntimeContext, String> {
-    let regions = collect_regions();
-    let hlboot_addr = unsafe { (*(api.setup as *const HlSetup)).file_path as usize };
-    if hlboot_addr == 0 {
-        return Err("hl_setup.file_path is null".to_string());
-    }
-    if !is_range_readable(&regions, hlboot_addr, size_of::<u16>()) {
-        return Err("hl_setup.file_path is not readable".to_string());
-    }
-    let hlboot_desc = read_utf16_prefix(hlboot_addr, 260);
-    log_line(&format!(
-        "using hl_setup.file_path {:p} value={}",
-        hlboot_addr as *const u8, hlboot_desc
-    ));
-    let mut matches = 0usize;
-    for region in regions
-        .iter()
-        .filter(|region| region.readable && region.writable)
-    {
-        let mut address = region.base;
-        let end = region
-            .base
-            .saturating_add(region.size.saturating_sub(size_of::<usize>()));
-        while address <= end {
-            let current = unsafe { *(address as *const usize) };
-            if current == hlboot_addr {
-                matches += 1;
-                if matches <= 4 {
-                    log_line(&format!(
-                        "candidate main_context at {:p}",
-                        address as *const u8
-                    ));
-                }
-                if let Some(runtime) = validate_runtime_context(&regions, address) {
-                    return Ok(runtime);
+// Read snapshots via the OS instead of dereferencing every address in
+// the game's writable heaps while the allocator is active.
+fn scan_runtime_words(regions: &[MemoryRegion], needle: usize, mut visit: impl FnMut(usize) -> bool) {
+    const CHUNK: usize = 1024 * 1024;
+    let mut buffer = vec![0u8; CHUNK];
+    for region in regions.iter().filter(|r| r.readable && r.writable) {
+        let mut offset = 0usize;
+        while offset < region.size {
+            let count = (region.size-offset).min(CHUNK);
+            let mut got = 0usize;
+            let ok = unsafe { ReadProcessMemory(GetCurrentProcess(),
+                (region.base+offset) as *const c_void, buffer.as_mut_ptr() as *mut c_void, count, &mut got) };
+            if ok != 0 && got == count {
+                for (i,word) in buffer[..count].chunks_exact(size_of::<usize>()).enumerate() {
+                    if usize::from_le_bytes(word.try_into().expect("native word")) == needle
+                        && visit(region.base+offset+i*size_of::<usize>()) { return; }
                 }
             }
-            address = address.saturating_add(size_of::<usize>());
+            offset += count;
         }
     }
-    Err(format!(
-        "could not resolve HashLink main_context from hlboot.dat pointer (candidates={matches})"
-    ))
 }
-
-fn validate_runtime_context(
-    regions: &[MemoryRegion],
-    main_context: usize,
-) -> Option<RuntimeContext> {
-    let code =
-        read_usize_if_readable(regions, main_context.wrapping_add(MAIN_CONTEXT_CODE_OFFSET))?;
-    let module = read_usize_if_readable(
-        regions,
-        main_context.wrapping_add(MAIN_CONTEXT_MODULE_OFFSET),
-    )?;
-    if code == 0 || module == 0 {
-        return None;
+fn describe_runtime_candidate(regions: &[MemoryRegion], address: usize) {
+    let code = read_usize_if_readable(regions, address+8).unwrap_or(0);
+    let module = read_usize_if_readable(regions, address+16).unwrap_or(0);
+    let version = read_i32_if_readable(regions, code);
+    let header: Vec<String> = (0..24).map(|i|
+        read_i32_if_readable(regions, code.saturating_add(i*4))
+            .map(|n| format!("{:08x}", n as u32)).unwrap_or_else(|| "-".to_owned())).collect();
+    log_line(&format!("context candidate {address:#x}: code={code:#x} module={module:#x} version={version:?} header={}", header.join(" ")));
+}
+fn find_runtime_context(api: &HashLinkApi) -> Result<RuntimeContext, String> {
+    if let Some(runtime) = VALIDATED_RUNTIME.get() { return Ok(*runtime); }
+    let regions = collect_regions();
+    let hlboot_addr = unsafe { (*(api.setup as *const HlSetup)).file_path as usize };
+    let mut resolved = None;
+    let mut matches = 0usize;
+    if hlboot_addr != 0 && is_range_readable(&regions, hlboot_addr, 2) {
+        log_line(&format!("using hl_setup.file_path {hlboot_addr:#x}"));
+        scan_runtime_words(&regions, hlboot_addr, |address| {
+            matches += 1;
+            if matches <= 16 { describe_runtime_candidate(&regions, address); }
+            resolved = validate_runtime_context(&regions, address);
+            resolved.is_some()
+        });
     }
-
-    let metadata = CodeMetadata::read(regions, code)?;
-    if read_usize_if_readable(regions, module)? != code { return None; }
-    let functions_ptrs = read_usize_if_readable(regions, module.checked_add(HL_MODULE_FUNCTIONS_PTRS_OFFSET)?)?;
+    // In the new runtime the bootstrap's file pointer is not guaranteed
+    // to sit beside code/module. Find the exact uploaded HLB7 header,
+    // then look for the module's back-reference to the validated code.
+    if resolved.is_none() {
+        log_line(&format!("main_context lookup failed ({matches} candidates); trying exact Fardensa header"));
+        let header_word = 7usize | (21730075usize << 32);
+        let mut codes = Vec::new();
+        scan_runtime_words(&regions, header_word, |address| {
+            if is_range_readable(&regions,address,24) {
+                let id = unsafe { slice::from_raw_parts((address+8) as *const u8,16) };
+                if id == [0xf4,0x26,0x72,0xc1,0xc5,0x8d,0x25,0x65,0x28,0x91,0xcb,0xc6,0xbe,0x68,0x43,0x97] {
+                    let metadata_ok = CodeMetadata::read(&regions,address).is_some();
+                    let header: Vec<String> = (0..52).map(|i|
+                        read_i32_if_readable(&regions,address+i*4)
+                            .map(|n| format!("{:08x}", n as u32)).unwrap_or_else(|| "-".to_owned())).collect();
+                    log_line(&format!("Fardensa code header at {address:#x} metadata_valid={metadata_ok} words={}", header.join(" ")));
+                    if metadata_ok { codes.push(address); }
+                }
+            }
+            codes.len() >= 4
+        });
+        for code in codes {
+            scan_runtime_words(&regions, code, |module| {
+                resolved = validate_code_module(&regions, 0, code, module);
+                resolved.is_some()
+            });
+            if resolved.is_some() { break; }
+        }
+    }
+    if let Some(runtime) = resolved {
+        let _ = VALIDATED_RUNTIME.set(runtime);
+        return Ok(runtime);
+    }
+    Err(format!("could not resolve validated HashLink context (file pointer candidates={matches}; Fardensa header fallback attempted)"))
+}
+fn validate_runtime_context(regions: &[MemoryRegion], main_context: usize) -> Option<RuntimeContext> {
+    let code = read_usize_if_readable(regions, main_context.checked_add(MAIN_CONTEXT_CODE_OFFSET)?)?;
+    let module = read_usize_if_readable(regions, main_context.checked_add(MAIN_CONTEXT_MODULE_OFFSET)?)?;
+    validate_code_module(regions, main_context, code, module)
+}
+fn validate_code_module(regions: &[MemoryRegion], main_context: usize, code: usize, module: usize) -> Option<RuntimeContext> {
+    if code == 0 || module == 0 || read_usize_if_readable(regions,module)? != code { return None; }
+    let metadata = CodeMetadata::read(regions,code)?;
     let table_len = metadata.nfunctions.checked_add(metadata.nnatives)?;
-    if !is_range_readable(regions, functions_ptrs, table_len.checked_mul(size_of::<usize>())?) { return None; }
+    let ptrs = read_usize_if_readable(regions,module.checked_add(HL_MODULE_FUNCTIONS_PTRS_OFFSET)?)?;
+    let indices = read_usize_if_readable(regions,module.checked_add(HL_MODULE_FUNCTIONS_INDEXES_OFFSET)?)?;
+    if !is_range_readable(regions,ptrs,table_len.checked_mul(size_of::<usize>())?)
+        || !is_range_readable(regions,indices,table_len.checked_mul(size_of::<i32>())?) { return None; }
+    let runtime = RuntimeContext {main_context,code,module};
+    // A matching memory word alone is never sufficient: resolve the
+    // expected Game.update through typed metadata before accepting.
+    let site = find_method_site_from_metadata(&runtime,"Game","update")?;
+    if metadata.version == 7 {
+        const GAME_UPDATE_FARDENSA: usize = 4464;
+        if read_usize_if_readable(regions,ptrs.checked_add(GAME_UPDATE_FARDENSA*size_of::<usize>())?)? != site.start { return None; }
+    }
     NEW_HASHLINK_RUNTIME.store(metadata.version == 7, Ordering::Release);
-    log_line(&format!("validated HashLink bytecode version {} ({} functions)", metadata.version, metadata.nfunctions));
-
-    Some(RuntimeContext {
-        main_context,
-        code,
-        module,
-    })
+    log_line(&format!("validated HashLink bytecode version {} ({} functions), module={module:#x}", metadata.version,metadata.nfunctions));
+    Some(runtime)
 }
 
 fn read_usize_if_readable(regions: &[MemoryRegion], address: usize) -> Option<usize> {
     if !is_range_readable(regions, address, size_of::<usize>()) {
         return None;
     }
-    Some(unsafe { *(address as *const usize) })
+    Some(unsafe { std::ptr::read_unaligned(address as *const usize) })
 }
 
 fn read_i32_if_readable(regions: &[MemoryRegion], address: usize) -> Option<i32> {
     if !is_range_readable(regions, address, size_of::<i32>()) {
         return None;
     }
-    Some(unsafe { *(address as *const i32) })
+    Some(unsafe { std::ptr::read_unaligned(address as *const i32) })
 }
 
 fn is_range_readable(regions: &[MemoryRegion], address: usize, len: usize) -> bool {
@@ -2690,7 +2724,15 @@ fn resolve_hotkey_config() -> Result<wartales_hideui_config::HotkeyConfig, Strin
     let instance = DLL_INSTANCE.load(Ordering::Relaxed) as HINSTANCE;
     let binary_dir = binary_dir_from_module(instance)
         .ok_or_else(|| "Could not resolve runtime DLL directory".to_string())?;
-    load_config(&binary_dir)
+    let config = load_config(&binary_dir)?;
+    // F10 now belongs to the base game's bug report menu.
+    // Keep the user's file intact and preserve every other custom key.
+    if config.virtual_key == 0x79 {
+        log_line("legacy F10 configuration remapped to F9 for Fardensa; hideui.toml unchanged");
+        Ok(wartales_hideui_config::default_hotkey())
+    } else {
+        Ok(config)
+    }
 }
 
 fn binary_dir_from_module(instance: HINSTANCE) -> Option<PathBuf> {
