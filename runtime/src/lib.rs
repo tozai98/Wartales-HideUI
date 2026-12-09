@@ -67,7 +67,6 @@ const PATCH_JUMP_SIZE: usize = 12;
 const SYMBOL_BUFFER_LEN: usize = 512;
 const GAME_UPDATE_SYMBOL: &str = "Game.update(";
 const HL_CODE_VERSION_OFFSET: usize = 0x00;
-const HL_CODE_NFUNCTIONS_OFFSET: usize = 0x20;
 const MAIN_CONTEXT_CODE_OFFSET: usize = 0x08;
 const MAIN_CONTEXT_MODULE_OFFSET: usize = 0x10;
 const HL_MODULE_FUNCTIONS_PTRS_OFFSET: usize = 0x20;
@@ -190,6 +189,103 @@ struct HlCode {
     falloc: *mut c_void,
 }
 
+// HashLink 2.0 HLB7 layout. Old HLB3-5 builds retain their original
+// layout. Validate the complete Fardensa header before using this ABI.
+#[repr(C)]
+struct HlCodeV7 {
+    version: i32,
+    file_size: i32,
+    build_id: [u8; 16],
+    raw_data: *mut u8,
+    raw_size: i32,
+    nints: i32,
+    nfloats: i32,
+    nstrings: i32,
+    nbytes: i32,
+    bytes_size: i32,
+    ntypes: i32,
+    nglobals: i32,
+    nnatives: i32,
+    nfunctions: i32,
+    nconstants: i32,
+    entrypoint: i32,
+    ndebugfiles: i32,
+    hasdebug: u8,
+    ints: *mut i32,
+    floats: *mut f64,
+    strings: *mut *mut c_char,
+    strings_lens: *mut i32,
+    bytes: *mut c_char,
+    bytes_pos: *mut i32,
+    debugfiles: *mut *mut c_char,
+    debugfiles_lens: *mut i32,
+    ustrings: *mut *mut u16,
+    types: *mut *mut HlType,
+    types_vslots: *mut i32,
+    globals: *mut *mut HlType,
+    natives: *mut c_void,
+    functions: *mut HlFunctionV7,
+}
+#[repr(C)]
+struct HlFunctionV7 {
+    findex: i32,
+    nregs: i32,
+    nops: i32,
+    r#ref: i32,
+    nassigns: i32,
+    t: *mut HlType,
+    regs: *mut *mut HlType,
+    ops: *mut c_void,
+    debug: *mut i32,
+    assigns: *mut i32,
+    obj: *mut HlTypeObj,
+    field_name: *const u16,
+}
+#[derive(Clone, Copy)]
+struct CodeMetadata {
+    version: i32,
+    ntypes: usize,
+    nglobals: usize,
+    nnatives: usize,
+    nfunctions: usize,
+    types: usize,
+    globals: usize,
+    functions: usize,
+}
+impl CodeMetadata {
+    fn read(regions: &[MemoryRegion], addr: usize) -> Option<Self> {
+        let version = read_i32_if_readable(regions, addr)?;
+        let result = if version == 7 {
+            if !is_range_readable(regions, addr, size_of::<HlCodeV7>()) { return None; }
+            let c = unsafe { &*(addr as *const HlCodeV7) };
+            // Counts and build ID extracted from the supplied Fardensa hlboot.dat.
+            // A different HLB7 layout/build fails closed rather than dereferencing
+            // an unverified type table.
+            if c.file_size != 21730075 || c.build_id != [0xf4,0x26,0x72,0xc1,0xc5,0x8d,0x25,0x65,0x28,0x91,0xcb,0xc6,0xbe,0x68,0x43,0x97]
+                || (c.nints,c.nfloats,c.nstrings,c.nbytes,c.ntypes,c.nglobals,c.nnatives,c.nfunctions,c.nconstants,c.entrypoint)
+                    != (1763,458,91720,0,54142,39744,613,62548,32641,61598) {
+                return None;
+            }
+            Self { version, ntypes: c.ntypes as usize, nglobals: c.nglobals as usize,
+                nnatives: c.nnatives as usize, nfunctions: c.nfunctions as usize,
+                types: c.types as usize, globals: c.globals as usize, functions: c.functions as usize }
+        } else if (3..=5).contains(&version) {
+            if !is_range_readable(regions, addr, size_of::<HlCode>()) { return None; }
+            let c = unsafe { &*(addr as *const HlCode) };
+            Self { version, ntypes: c.ntypes as usize, nglobals: c.nglobals as usize,
+                nnatives: c.nnatives as usize, nfunctions: c.nfunctions as usize,
+                types: c.types as usize, globals: c.globals as usize, functions: c.functions as usize }
+        } else { return None; };
+        if !(1..=200000).contains(&result.ntypes) || !(1..=200000).contains(&result.nglobals)
+            || !(1..=200000).contains(&result.nfunctions) || result.nnatives > 20000 { return None; }
+        let type_stride = if version == 7 { size_of::<usize>() } else { size_of::<HlType>() };
+        let fn_stride = if version == 7 { size_of::<HlFunctionV7>() } else { size_of::<HlFunction>() };
+        if !is_range_readable(regions, result.types, result.ntypes.checked_mul(type_stride)?)
+            || !is_range_readable(regions, result.globals, result.nglobals.checked_mul(size_of::<usize>())?)
+            || !is_range_readable(regions, result.functions, result.nfunctions.checked_mul(fn_stride)?) { return None; }
+        Some(result)
+    }
+}
 #[repr(C)]
 struct VDynamic {
     t: *mut HlType,
@@ -1277,43 +1373,8 @@ fn find_game_update_site(api: &HashLinkApi) -> Result<HookSite, String> {
         "resolved runtime context main={:p} code={:p} module={:p}",
         runtime.main_context as *const u8, runtime.code as *const u8, runtime.module as *const u8
     ));
-
-    if let Some(site) = find_method_site_from_metadata(&runtime, "Game", "update") {
-        return Ok(site);
-    }
-    log_line("metadata lookup for Game.update failed, falling back to resolve_symbol scan");
-
-    let nfunctions = unsafe { (*(runtime.code as *const HlCode)).nfunctions };
-    if nfunctions <= 0 || nfunctions > 200_000 {
-        return Err(format!("invalid hl_code.nfunctions value: {nfunctions}"));
-    }
-    let functions_ptrs =
-        unsafe { *(runtime.module.wrapping_add(HL_MODULE_FUNCTIONS_PTRS_OFFSET) as *const usize) };
-    if functions_ptrs == 0 {
-        return Err("hl_module.functions_ptrs is null".to_string());
-    }
-
-    log_line(&format!(
-        "searching {} HashLink function pointers at {:p}",
-        nfunctions, functions_ptrs as *const u8
-    ));
-    for index in 0..(nfunctions as usize) {
-        let address =
-            unsafe { *(functions_ptrs.wrapping_add(index * size_of::<usize>()) as *const usize) };
-        if address == 0 {
-            continue;
-        }
-        if let Some(symbol) = resolve_symbol_string(api, address as *mut c_void) {
-            if symbol.starts_with(GAME_UPDATE_SYMBOL) {
-                log_line(&format!(
-                    "located Game.update entry={:p} index={} symbol={}",
-                    address as *const u8, index, symbol
-                ));
-                return Ok(HookSite { start: address });
-            }
-        }
-    }
-    Err("could not locate Game.update in hl_module.functions_ptrs".to_string())
+    find_method_site_from_metadata(&runtime, "Game", "update")
+        .ok_or_else(|| "could not locate Game.update in validated HashLink metadata".to_string())
 }
 
 fn find_method_site_from_metadata(
@@ -1321,65 +1382,43 @@ fn find_method_site_from_metadata(
     owner_type_name: &str,
     field_name_wanted: &str,
 ) -> Option<HookSite> {
-    let code = unsafe { &*(runtime.code as *const HlCode) };
-    if code.functions.is_null() {
-        log_line("hl_code.functions is null");
-        return None;
-    }
+    let regions = collect_regions();
+    let code = CodeMetadata::read(&regions, runtime.code)?;
+    let table_len = code.nfunctions.checked_add(code.nnatives)?;
+    let functions_ptrs = read_usize_if_readable(&regions, runtime.module.checked_add(HL_MODULE_FUNCTIONS_PTRS_OFFSET)?)?;
+    let functions_indexes = read_usize_if_readable(&regions, runtime.module.checked_add(HL_MODULE_FUNCTIONS_INDEXES_OFFSET)?)?;
+    if !is_range_readable(&regions, functions_ptrs, table_len.checked_mul(size_of::<usize>())?)
+        || !is_range_readable(&regions, functions_indexes, table_len.checked_mul(size_of::<i32>())?) { return None; }
 
-    let nfunctions = code.nfunctions;
-    if nfunctions <= 0 || nfunctions > 200_000 {
-        log_line(&format!(
-            "hl_code.nfunctions metadata check failed: {nfunctions}"
-        ));
-        return None;
-    }
-
-    let functions_ptrs =
-        unsafe { *(runtime.module.wrapping_add(HL_MODULE_FUNCTIONS_PTRS_OFFSET) as *const usize) };
-    let functions_indexes = unsafe {
-        *(runtime
-            .module
-            .wrapping_add(HL_MODULE_FUNCTIONS_INDEXES_OFFSET) as *const usize)
-    };
-    if functions_ptrs == 0 || functions_indexes == 0 {
-        log_line("hl_module.functions_ptrs or functions_indexes is null");
-        return None;
-    }
-
-    for module_index in 0..(nfunctions as usize) {
-        let metadata_index =
-            unsafe { *((functions_indexes + module_index * size_of::<i32>()) as *const i32) };
-        if metadata_index < 0 || metadata_index >= nfunctions {
-            continue;
-        }
-        let function = unsafe { &*code.functions.add(metadata_index as usize) };
-        if function.obj.is_null() || function.field_name.is_null() {
-            continue;
-        }
-
-        let owner_name = read_utf16_ptr(unsafe { (*function.obj).name }, 128);
-        let field_name = read_utf16_ptr(function.field_name, 128);
-        if let (Some(owner_name), Some(field_name)) = (owner_name, field_name) {
-            if owner_name == owner_type_name && field_name == field_name_wanted {
-                let entry = unsafe {
-                    *((functions_ptrs + module_index * size_of::<usize>()) as *const usize)
-                };
-                if entry != 0 {
-                    log_line(&format!(
-                        "located {}.{} via metadata module_index={} metadata_index={} entry={:p}",
-                        owner_type_name,
-                        field_name_wanted,
-                        module_index,
-                        metadata_index,
-                        entry as *const u8
-                    ));
-                    return Some(HookSite { start: entry });
-                }
-            }
+    for metadata_index in 0..code.nfunctions {
+        let (findex, obj, field) = if code.version == 7 {
+            let f = unsafe { &*(code.functions as *const HlFunctionV7).add(metadata_index) };
+            (f.findex, f.obj, f.field_name)
+        } else {
+            let f = unsafe { &*(code.functions as *const HlFunction).add(metadata_index) };
+            (f.findex, f.obj, f.field_name)
+        };
+        if findex < 0 || findex as usize >= table_len || obj.is_null() || field.is_null()
+            || !is_range_readable(&regions, obj as usize, size_of::<HlTypeObj>()) { continue; }
+        let owner = unsafe { (*obj).name };
+        // Require bounded, readable UTF16 buffers. Some non-method entries
+        // use the union member as a reference to another function.
+        let name_matches = |p: *const u16, wanted: &str| {
+            let n = wanted.encode_utf16().count();
+            if p.is_null() || !is_range_readable(&regions, p as usize, (n+1)*2) { return false; }
+            let buf = unsafe { slice::from_raw_parts(p, n+1) };
+            buf[n] == 0 && buf[..n].iter().copied().eq(wanted.encode_utf16())
+        };
+        if !name_matches(owner, owner_type_name) || !name_matches(field, field_name_wanted) { continue; }
+        let index = findex as usize;
+        if read_i32_if_readable(&regions, functions_indexes + index * size_of::<i32>())? != metadata_index as i32 { continue; }
+        let entry = read_usize_if_readable(&regions, functions_ptrs + index * size_of::<usize>())?;
+        if entry != 0 && is_range_readable(&regions, entry, 64) {
+            log_line(&format!("located {}.{} via HLB{} metadata function={} entry={:p}",
+                owner_type_name, field_name_wanted, code.version, index, entry as *const u8));
+            return Some(HookSite { start: entry });
         }
     }
-
     None
 }
 
@@ -1568,41 +1607,45 @@ fn resolve_prefs_object(
     None
 }
 
+// Locate typed static globals via the module's globals table. This
+// avoids both the old hardcoded Key index and HLB7's changed type array.
+fn resolve_named_global_slot(runtime: &RuntimeContext, regions: &[MemoryRegion], owner: &str) -> Option<usize> {
+    let code = CodeMetadata::read(regions, runtime.code)?;
+    let size = read_i32_if_readable(regions, runtime.module.checked_add(0x0C)?)?;
+    let indices = read_usize_if_readable(regions, runtime.module.checked_add(0x10)?)?;
+    let base = read_usize_if_readable(regions, runtime.module.checked_add(0x18)?)?;
+    if size <= 0 || indices == 0 || base == 0 { return None; }
+    if !is_range_readable(regions, indices, code.nglobals.checked_mul(4)?) { return None; }
+    let mut found = None;
+    for index in 0..code.nglobals {
+        let ty = read_usize_if_readable(regions, code.globals + index * size_of::<usize>())?;
+        if !is_range_readable(regions, ty, size_of::<HlType>()) { continue; }
+        let ty = ty as *mut HlType;
+        if !matches!(unsafe { (*ty).kind }, TYPE_KIND_OBJ | TYPE_KIND_STRUCT) { continue; }
+        let obj = unsafe { (*ty).data as *mut HlTypeObj };
+        if !is_range_readable(regions, obj as usize, size_of::<HlTypeObj>()) { continue; }
+        let p = unsafe { (*obj).name };
+        let n = owner.encode_utf16().count();
+        if p.is_null() || !is_range_readable(regions, p as usize, (n+1)*2) { continue; }
+        let buf = unsafe { slice::from_raw_parts(p, n+1) };
+        if buf[n] != 0 || !buf[..n].iter().copied().eq(owner.encode_utf16()) { continue; }
+        let off = read_i32_if_readable(regions, indices + index*4)?;
+        if off < 0 || (off as usize).checked_add(size_of::<usize>())? > size as usize { continue; }
+        let slot = base.checked_add(off as usize)?;
+        let value = read_usize_if_readable(regions, slot)?;
+        if !is_valid_dynamic_object(regions, value) { continue; }
+        if unsafe { (*(value as *mut VDynamic)).t } != ty { continue; }
+        if found.is_some() && found != Some(slot) { return None; }
+        found = Some(slot);
+    }
+    found
+}
 fn resolve_static_object(runtime: &RuntimeContext, owner_type_name: &str) -> Option<*mut VDynamic> {
-    let code = unsafe { &*(runtime.code as *const HlCode) };
-    if code.types.is_null() || code.ntypes <= 0 {
-        return None;
-    }
-
-    for index in 0..(code.ntypes as usize) {
-        let ty = unsafe { code.types.add(index) };
-        let kind = unsafe { (*ty).kind };
-        if kind != TYPE_KIND_OBJ && kind != TYPE_KIND_STRUCT {
-            continue;
-        }
-        let type_obj = unsafe { (*ty).data as *mut HlTypeObj };
-        if type_obj.is_null() {
-            continue;
-        }
-        let Some(type_name) = read_utf16_ptr(unsafe { (*type_obj).name }, 128) else {
-            continue;
-        };
-        if !static_type_name_matches(&type_name, owner_type_name)
-            || unsafe { (*type_obj).global_value.is_null() }
-        {
-            continue;
-        }
-        let value = unsafe { *(*type_obj).global_value };
-        if !value.is_null() {
-            log_line(&format!(
-                "resolved static object {} at {:p}",
-                owner_type_name, value as *const u8
-            ));
-            return Some(value as *mut VDynamic);
-        }
-    }
-
-    None
+    let regions = collect_regions();
+    let slot = resolve_named_global_slot(runtime, &regions, owner_type_name)?;
+    let value = read_usize_if_readable(&regions, slot)?;
+    log_line(&format!("resolved static object {} via typed global at {:p}", owner_type_name, value as *const u8));
+    Some(value as *mut VDynamic)
 }
 
 fn static_type_name_matches(actual: &str, expected: &str) -> bool {
@@ -1828,26 +1871,12 @@ fn validate_runtime_context(
         return None;
     }
 
-    let version = read_i32_if_readable(regions, code.wrapping_add(HL_CODE_VERSION_OFFSET))?;
-    if !(3..=5).contains(&version) {
-        return None;
-    }
-
-    let nfunctions = read_i32_if_readable(regions, code.wrapping_add(HL_CODE_NFUNCTIONS_OFFSET))?;
-    if nfunctions <= 0 || nfunctions > 200_000 {
-        return None;
-    }
-
-    let functions_ptrs = read_usize_if_readable(
-        regions,
-        module.wrapping_add(HL_MODULE_FUNCTIONS_PTRS_OFFSET),
-    )?;
-    if functions_ptrs == 0 {
-        return None;
-    }
-    if !is_range_readable(regions, functions_ptrs, size_of::<usize>()) {
-        return None;
-    }
+    let metadata = CodeMetadata::read(regions, code)?;
+    if read_usize_if_readable(regions, module)? != code { return None; }
+    let functions_ptrs = read_usize_if_readable(regions, module.checked_add(HL_MODULE_FUNCTIONS_PTRS_OFFSET)?)?;
+    let table_len = metadata.nfunctions.checked_add(metadata.nnatives)?;
+    if !is_range_readable(regions, functions_ptrs, table_len.checked_mul(size_of::<usize>())?) { return None; }
+    log_line(&format!("validated HashLink bytecode version {} ({} functions)", metadata.version, metadata.nfunctions));
 
     Some(RuntimeContext {
         main_context,
@@ -3505,38 +3534,15 @@ fn active_battle(api: &HashLinkApi, game: *mut VDynamic) -> Option<*mut VDynamic
 // The OS held-key sampling used by the free camera remains independent.
 static BATTLE_KEY_SLOT: OnceLock<usize> = OnceLock::new();
 
-// The current HLB has a single hxd.$Key global at index 7575, read by
-// isPressed. Its type object's global_value is unset (glob=0 in HLB).
-// Resolve via hl_module.globals_indexes/data; check the type and all
-// memory ranges before accepting the slot. On another game version
-// a mismatch leaves vanilla input intact.
+// Resolve the keyboard object by its actual type, not a bytecode
+// global index (7575 in the old build, 7837 in Fardensa).
 fn resolve_battle_key_owner(api: &HashLinkApi) -> Option<*mut VDynamic> {
     let regions = collect_regions();
     let slot = if let Some(&slot) = BATTLE_KEY_SLOT.get() {
         slot
     } else {
-        const KEY_GLOBAL: usize = 7575;
         let runtime = find_runtime_context(api).ok()?;
-        let code = unsafe { &*(runtime.code as *const HlCode) };
-        if code.nglobals <= KEY_GLOBAL as i32 || code.globals.is_null() { return None; }
-        let ty_addr = read_usize_if_readable(&regions,
-            (code.globals as usize).checked_add(KEY_GLOBAL * size_of::<usize>())?)?;
-        if !is_range_readable(&regions, ty_addr, size_of::<HlType>()) ||
-            !type_inherits_named(ty_addr as *mut HlType, "hxd.$Key") { return None; }
-        // HashLink 1.13 hl_module: globals_size 0x0C, indices 0x10,
-        // globals_data 0x18; functions_ptrs 0x20 (already used).
-        let size = read_i32_if_readable(&regions, runtime.module.checked_add(0x0C)?)?;
-        let indices = read_usize_if_readable(&regions, runtime.module.checked_add(0x10)?)?;
-        let base = read_usize_if_readable(&regions, runtime.module.checked_add(0x18)?)?;
-        if size <= 0 || indices == 0 || base == 0 { return None; }
-        let off = read_i32_if_readable(&regions, indices.checked_add(KEY_GLOBAL * 4)?)?;
-        if off < 0 || (off as usize).checked_add(size_of::<usize>())? > size as usize {
-            return None;
-        }
-        let slot = base.checked_add(off as usize)?;
-        let value = read_usize_if_readable(&regions, slot)?;
-        if !is_valid_dynamic_object(&regions, value) ||
-            !type_inherits_named(unsafe { (*(value as *mut VDynamic)).t }, "hxd.$Key") { return None; }
+        let slot = resolve_named_global_slot(&runtime, &regions, "hxd.$Key")?;
         let _ = BATTLE_KEY_SLOT.set(slot);
         log_line("battle Page keys: resolved typed hxd.$Key module global");
         slot
