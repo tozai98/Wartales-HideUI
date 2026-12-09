@@ -1,7 +1,7 @@
-name: HideUI battle camera test
+name: Photo Mode Fardensa compatibility test
 on:
   push:
-    branches: [battle-camera-test]
+    branches: [fardensa-compatibility]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,6 +14,6 @@ jobs:
       - run: cargo +stable build --release --locked -p wartales-hideui-proxy-dinput8
       - uses: actions/upload-artifact@v4
         with:
-          name: Wartales-HideUI-Battle-Camera-Test
+          name: Wartales-Photo-Mode-Fardensa-Test
           path: target/release/dinput8.dll
           if-no-files-found: error
