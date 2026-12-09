@@ -458,7 +458,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa native grid zoom test (F10 default)");
+    log_line("worker thread started | Photo Mode Fardensa persistent grid zoom test (F10 default)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -3425,7 +3425,9 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
         log_line("grid native zoom unavailable: required typed mode/world/camera fields not resolved");
     }
     unsafe { original(camp, dt); }
-    drop(zoom_scope);
+    // Keep the native distance selection active through the entire
+    // presentation transform, including the camera matrix refreshes.
+    // The guard restores the controller fields on every return.
     if !hidden_active() || !REQUESTED_HIDDEN.load(Ordering::Relaxed) || key_held(VK_NUMPAD5) {
         return;
     }
@@ -3492,9 +3494,18 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
             state.pan[2] = (state.pan[2] + movement[2] * rate).clamp(-CAMERA_HEIGHT_LIMIT, CAMERA_HEIGHT_LIMIT);
         }
     }
-    if state.pan != [0.0; 3] {
+    // Keep zoom as an absolute desired orbit radius, not as a second
+    // multiplier of the native zoom. A native drag/rotation refresh may
+    // have returned the pose to its default distance earlier this frame.
+    // Apply the radius and the unchanged XYZ pan as one transform.
+    let wanted_distance = state.zoom_base_distance
+        .map(|base| (base * state.log_zoom.exp()).clamp(0.1,10000.0))
+        .filter(|v| v.is_finite())
+        .unwrap_or(distance);
+    let scale = wanted_distance / distance;
+    if state.pan != [0.0; 3] || (wanted_distance-distance).abs() > 0.00001 {
         let target_out = [t[0] + state.pan[0], t[1] + state.pan[1], t[2] + state.pan[2]];
-        let pos_out = std::array::from_fn(|i| p[i] + state.pan[i]);
+        let pos_out = std::array::from_fn(|i| target_out[i] + delta[i]*scale);
         camp_write_vector(api, target, keys, target_out);
         camp_write_vector(api, pos, keys, pos_out);
         refresh_height_camera(camera);
@@ -3503,6 +3514,9 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
             base_pos: p, base_target: t, written_pos: pos_out, written_target: target_out,
         });
     }
+    // Only restore the temporary native controller fields once zoom
+    // and translation have both been applied to the live camera.
+    drop(zoom_scope);
     CAMP_CAMERA.with(|slot| slot.set(state));
 }
 
