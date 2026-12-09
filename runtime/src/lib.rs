@@ -4059,7 +4059,7 @@ fn hide_battle_slot_models(game: *mut VDynamic) {
         }
     }
     if !hidden.is_empty() && !SLOT_MODELS_LOGGED.swap(true, Ordering::Relaxed) {
-        log_line(&format!("F10: hidden {} battle deployment slot model(s)", hidden.len()));
+        log_line(&format!("Photo Mode: hidden {} battle deployment slot model(s)", hidden.len()));
     }
     HIDDEN_SLOT_MODELS.with(|s| *s.borrow_mut() = hidden);
 }
@@ -4195,7 +4195,7 @@ fn hide_battle_extra_visuals(game: *mut VDynamic) {
                 BattleExtraKind::Range => (8, "range graphics"),
             };
             if BATTLE_EXTRA_LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-                log_line(&format!("F10: hidden battle {label}"));
+                log_line(&format!("Photo Mode: hidden battle {label}"));
             }
             hidden.push(id);
         }
