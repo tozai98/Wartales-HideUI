@@ -1,7 +1,7 @@
-name: Photo Mode Fardensa compatibility test
+name: Photo Mode Fardensa fog isolation test
 on:
   push:
-    branches: [fardensa-compatibility]
+    branches: [fardensa-fog-isolation]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,6 +14,6 @@ jobs:
       - run: cargo +stable build --release --locked -p wartales-hideui-proxy-dinput8
       - uses: actions/upload-artifact@v4
         with:
-          name: Wartales-Photo-Mode-Fardensa-Test
+          name: Wartales-Photo-Mode-Fog-Isolation
           path: target/release/dinput8.dll
           if-no-files-found: error
