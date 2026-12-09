@@ -458,7 +458,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa context-fix 3");
+    log_line("worker thread started | Photo Mode Fardensa context-fix 3 (F10 default)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -2724,15 +2724,7 @@ fn resolve_hotkey_config() -> Result<wartales_hideui_config::HotkeyConfig, Strin
     let instance = DLL_INSTANCE.load(Ordering::Relaxed) as HINSTANCE;
     let binary_dir = binary_dir_from_module(instance)
         .ok_or_else(|| "Could not resolve runtime DLL directory".to_string())?;
-    let config = load_config(&binary_dir)?;
-    // F10 now belongs to the base game's bug report menu.
-    // Keep the user's file intact and preserve every other custom key.
-    if config.virtual_key == 0x79 {
-        log_line("legacy F10 configuration remapped to F9 for Fardensa; hideui.toml unchanged");
-        Ok(wartales_hideui_config::default_hotkey())
-    } else {
-        Ok(config)
-    }
+    load_config(&binary_dir)
 }
 
 fn binary_dir_from_module(instance: HINSTANCE) -> Option<PathBuf> {
