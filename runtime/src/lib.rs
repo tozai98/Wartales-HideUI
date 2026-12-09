@@ -458,7 +458,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa tile-branch test (F10 default)");
+    log_line("worker thread started | Photo Mode Fardensa tile and grid zoom test 2 (F10 default)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -3163,15 +3163,22 @@ struct CampApplied {
     written_target: [f64; 3],
 }
 #[derive(Clone, Copy)]
+struct CampZoomApplied {
+    camera: usize,
+    base: f64,
+    written: f64,
+}
+#[derive(Clone, Copy)]
 struct CampCameraState {
     camp: usize,
     pan: [f64; 3],
     log_zoom: f64,
     applied: Option<CampApplied>,
+    optical: Option<CampZoomApplied>,
 }
 impl Default for CampCameraState {
     fn default() -> Self {
-        Self { camp: 0, pan: [0.0; 3], log_zoom: 0.0, applied: None }
+        Self { camp: 0, pan: [0.0; 3], log_zoom: 0.0, applied: None, optical: None }
     }
 }
 thread_local! {
@@ -3241,12 +3248,30 @@ fn undo_camp_camera(api: &HashLinkApi, camp: *mut VDynamic, applied: CampApplied
     }
     if changed { refresh_height_camera(camera); }
 }
+fn camp_optical_zoom_key(api: &HashLinkApi, camera: *mut VDynamic) -> Option<i32> {
+    let key = hash(api, "zoom");
+    let ty = lookup_field_type(unsafe { (*camera).t }, key, "zoom")?;
+    if unsafe { (*ty).kind } != 6 { return None; }
+    Some(key)
+}
+fn undo_camp_optical_zoom(api: &HashLinkApi, camp: *mut VDynamic, applied: CampZoomApplied) {
+    let Some((camera, _, _, _)) = scene_camera_vectors(api, camp) else { return; };
+    if camera as usize != applied.camera { return; }
+    let Some(key) = camp_optical_zoom_key(api,camera) else { return; };
+    let current = unsafe { (api.dyn_getd)(camera,key) };
+    if (current-applied.written).abs() < 0.00001 {
+        write_number_field(api,camera,key,applied.base);
+        refresh_height_camera(camera);
+    }
+}
 fn reset_camp_camera(game: *mut VDynamic) {
     let state = CAMP_CAMERA.with(|slot| slot.replace(CampCameraState::default()));
-    let Some(applied) = state.applied else { return; };
     let Ok(api) = resolve_hashlink() else { return; };
     if let Some(camp) = active_camp(api, game) {
-        if camp as usize == state.camp { undo_camp_camera(api, camp, applied); }
+        if camp as usize == state.camp {
+            if let Some(applied) = state.applied { undo_camp_camera(api, camp, applied); }
+            if let Some(applied) = state.optical { undo_camp_optical_zoom(api, camp, applied); }
+        }
     }
 }
 fn discard_inactive_camp_camera(game: *mut VDynamic) {
@@ -3342,6 +3367,7 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
         return;
     };
     if let Some(applied) = state.applied.take() { undo_camp_camera(api, camp, applied); }
+    if let Some(applied) = state.optical.take() { undo_camp_optical_zoom(api, camp, applied); }
     unsafe { original(camp, dt); }
     if !hidden_active() || !REQUESTED_HIDDEN.load(Ordering::Relaxed) || key_held(VK_NUMPAD5) {
         return;
@@ -3369,8 +3395,15 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
     if !key_held(VK_NUMPAD0) && dt.is_finite() && dt > 0.0 {
         let dt = dt.min(0.1);
         let zoom = held_axis(VK_NUMPAD_ADD, VK_NUMPAD_SUBTRACT);
-        state.log_zoom = (state.log_zoom - zoom * CAMERA_ANGULAR_RATE * dt)
+        // Use the camera's native optical zoom (makeFrustumMatrix reads
+        // h3d.Camera.zoom), rather than changing the orbit distance that
+        // the grid-mode camera controller can overwrite later.
+        let was_zoom = state.log_zoom;
+        state.log_zoom = (state.log_zoom - zoom * 0.65 * dt)
             .clamp(-2.302585092994046, 1.6094379124341003);
+        if zoom != 0.0 && was_zoom == 0.0 {
+            log_line(&format!("grid optical zoom key: tavern={tavern} direction={zoom} dt={dt}"));
+        }
         let x = held_axis(VK_NUMPAD6, VK_NUMPAD4);
         let y = held_axis(VK_NUMPAD2, VK_NUMPAD8);
         // Both CampMode and TavernMode use this persistent XYZ offset.
@@ -3412,10 +3445,9 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
             state.pan[2] = (state.pan[2] + movement[2] * rate).clamp(-CAMERA_HEIGHT_LIMIT, CAMERA_HEIGHT_LIMIT);
         }
     }
-    if state.log_zoom != 0.0 || state.pan != [0.0; 3] {
-        let scale = state.log_zoom.exp();
+    if state.pan != [0.0; 3] {
         let target_out = [t[0] + state.pan[0], t[1] + state.pan[1], t[2] + state.pan[2]];
-        let pos_out = std::array::from_fn(|i| target_out[i] + delta[i] * scale);
+        let pos_out = std::array::from_fn(|i| p[i] + state.pan[i]);
         camp_write_vector(api, target, keys, target_out);
         camp_write_vector(api, pos, keys, pos_out);
         refresh_height_camera(camera);
@@ -3423,6 +3455,17 @@ unsafe fn persistent_grid_camera_update(camp: *mut VDynamic, dt: f64, original: 
             pos: pos as usize, target: target as usize,
             base_pos: p, base_target: t, written_pos: pos_out, written_target: target_out,
         });
+    }
+    if state.log_zoom != 0.0 {
+        if let Some(key) = camp_optical_zoom_key(api,camera) {
+            let base = unsafe { (api.dyn_getd)(camera,key) };
+            if base.is_finite() && base > 0.0001 {
+                let written = (base * (-state.log_zoom).exp()).clamp(0.05, 20.0);
+                write_number_field(api,camera,key,written);
+                refresh_height_camera(camera);
+                state.optical = Some(CampZoomApplied { camera: camera as usize, base, written });
+            }
+        }
     }
     CAMP_CAMERA.with(|slot| slot.set(state));
 }
@@ -3911,6 +3954,26 @@ fn prepare_tile_branch_patch(api: &HashLinkApi) -> Result<TileBranchPatch, Strin
     }
     let before = unsafe { slice::from_raw_parts(begin as *const u8, end-begin) }.to_vec();
     let mut after = before.clone();
+    // Log the actual map; optimized floating point comparisons can have
+    // local unordered-value jumps and label/edge moves in HLB7.
+    let landmarks: Vec<_> = (1412..=1414).chain(1433..=1444)
+        .map(|op| at(op).map(|p| (op, p-site.start))).collect::<Result<_,_>>()?;
+    log_line(&format!("F8 tile JIT opcode offsets: {landmarks:x?}"));
+    let loop_end = at(1414)?;
+    let load_end = at(1443)?;
+    let mut common_skip = None;
+    for op in [1434usize, 1436, 1438, 1440] {
+        let a = at(op)?;
+        let b = at(op+1)?;
+        if a >= b || a < begin || b > end { return Err("invalid comparison diagnostic range".into()); }
+        let mut dec = Decoder::with_ip(64, &before[a-begin..b-begin], a as u64, DecoderOptions::NONE);
+        while dec.can_decode() {
+            let ins = dec.decode();
+            if ins.flow_control() == iced_x86::FlowControl::ConditionalBranch {
+                log_line(&format!("F8 comparison {op}: {:?} +{:#x} -> +{:#x}", ins.mnemonic(), ins.ip() as usize-site.start, (ins.near_branch_target() as usize).wrapping_sub(site.start)));
+            }
+        }
+    }
     for op in [1434usize, 1436, 1438, 1440] {
         let a = at(op)?;
         let b = at(op+1)?;
@@ -3933,12 +3996,30 @@ fn prepare_tile_branch_patch(api: &HashLinkApi) -> Result<TileBranchPatch, Strin
             let short = len == 2 && (0x70..=0x7f).contains(&before[pos]);
             let near = len == 6 && before[pos] == 0x0f && (0x80..=0x8f).contains(&before[pos+1]);
             if !short && !near { return Err(format!("unsupported branch encoding at {op}")); }
+            // The JIT emits parity checks for unordered floating point
+            // operands. Leave local branches within this opcode or to
+            // its successor intact; only change the tile selection edge.
+            if target > ins.ip() as usize && target <= b && target < skip {
+                continue;
+            }
+            let is_skip = (target >= loop_start && target <= loop_end)
+                || (target >= skip && target < load)
+                // Observed first skip edge in the supplied build #34 log.
+                // All three comparisons must agree if this optimized
+                // edge is not represented exactly by the opcode map.
+                || (target == site.start + 0x473c && target < begin);
             if op != 1440 {
-                if !((skip < load && target == skip) || target == loop_start) {
+                if !is_skip {
                     return Err(format!("tile skip target mismatch at {op}: {target:#x}"));
                 }
+                if target == site.start + 0x473c && !(target >= loop_start && target <= loop_end) {
+                    if common_skip.is_some() && common_skip != Some(target) {
+                        return Err("inconsistent optimized tile skip edge".into());
+                    }
+                    common_skip = Some(target);
+                }
                 after[pos..pos+len].fill(0x90);
-            } else if target == load {
+            } else if target >= load && target <= load_end {
                 // Force the existing successful path, leaving the original
                 // register allocation and all load/exception code intact.
                 if short {
@@ -3950,15 +4031,14 @@ fn prepare_tile_branch_patch(api: &HashLinkApi) -> Result<TileBranchPatch, Strin
                     after[pos+1..pos+5].copy_from_slice(&rel.to_le_bytes());
                     after[pos+5] = 0x90;
                 }
-            } else if (target == loop_start || (skip < load && target == skip))
-                && ins.next_ip() as usize == load {
+            } else if is_skip && ins.next_ip() as usize == load {
                 after[pos..pos+len].fill(0x90);
             } else {
                 return Err(format!("tile load branch target mismatch at {op}: {target:#x}"));
             }
             found += 1;
         }
-        if found != 1 { return Err(format!("expected one conditional branch at opcode {op}, got {found}")); }
+        if found != 1 { return Err(format!("expected one tile selection branch at opcode {op}, got {found}")); }
     }
     Ok(TileBranchPatch { address: begin, before, after })
 }
