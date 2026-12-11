@@ -43,6 +43,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const HOTKEY_ID: i32 = 0x5754;
 const FOG_HOTKEY_ID: i32 = 0x5755;
+const PREVIEW_HOTKEY_ID: i32 = 0x5756;
+const VK_F7: u32 = 0x76;
+static PREVIEW_TOGGLE_PENDING: AtomicBool = AtomicBool::new(false);
 const VK_F8: u32 = 0x77;
 const MOD_NOREPEAT_FLAGS: u32 = 0x4000;
 const HOTKEY_DEBOUNCE_MS: isize = 250;
@@ -458,7 +461,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa persistent grid zoom test (F10 default)");
+    log_line("worker thread started | Photo Mode Fardensa character preview test (F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -482,6 +485,10 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
         null_mut(), FOG_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_F8,
     ) != 0;
     log_line(if fog_hotkey_ok { "registered F8 fog-of-war toggle" } else { "could not register F8 fog-of-war toggle" });
+    let preview_hotkey_ok = hotkey.virtual_key != VK_F7 && RegisterHotKey(
+        null_mut(), PREVIEW_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_F7,
+    ) != 0;
+    log_line(if preview_hotkey_ok { "registered F7 character preview toggle" } else { "could not register F7 character preview toggle" });
     match resolve_hashlink() {
         Ok(api) => {
             let _ = hashes(api);
@@ -492,6 +499,17 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
 
     let mut msg: MSG = zeroed();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        if msg.message == WM_HOTKEY && msg.wParam == PREVIEW_HOTKEY_ID as usize {
+            match resolve_hashlink().and_then(ensure_game_update_detour) {
+                Ok(_) => {
+                    DETOUR_INSTALLED.store(true, Ordering::Release);
+                    PREVIEW_TOGGLE_PENDING.store(true, Ordering::Release);
+                    log_line("F7: character preview toggle requested");
+                }
+                Err(err) => log_line(&format!("F7 character preview toggle unavailable: {err}")),
+            }
+            continue;
+        }
         if msg.message == WM_HOTKEY && msg.wParam == FOG_HOTKEY_ID as usize {
             match resolve_hashlink() {
                 Ok(api) => toggle_visual_fog(api),
@@ -579,6 +597,7 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
         DispatchMessageW(&msg);
     }
 
+    if preview_hotkey_ok { UnregisterHotKey(null_mut(), PREVIEW_HOTKEY_ID); }
     if fog_hotkey_ok { UnregisterHotKey(null_mut(), FOG_HOTKEY_ID); }
     UnregisterHotKey(null_mut(), HOTKEY_ID);
     log_line("worker thread stopped");
@@ -600,6 +619,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         return;
     }
 
+    restore_character_preview(game);
     let toggle_requested = PENDING_TOGGLE.swap(false, Ordering::AcqRel);
     let was_hidden = hidden_active();
     let desired_hidden = REQUESTED_HIDDEN.load(Ordering::Relaxed);
@@ -633,6 +653,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
             Err(err) => log_line(&format!("toggle skipped: {err}")),
         }
         original(game, dt);
+        update_character_preview(game);
         match restore_tavern_hidden_state(game) {
             Ok(changed) if changed > 0 => log_line(&format!("restored {changed} Tavern target(s)")),
             Ok(_) => {}
@@ -662,6 +683,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
     let battle_scope = BattleInputScope::enter(game, desired_hidden && was_hidden);
     original(game, dt);
     drop(battle_scope);
+    update_character_preview(game);
 
     let keep_hidden = hidden_active();
     let desired_hidden = REQUESTED_HIDDEN.load(Ordering::Relaxed);
@@ -4467,6 +4489,142 @@ fn battle_visual_array(api: &HashLinkApi, owner: *mut VDynamic, name: &str) -> V
         if p.is_null() { None } else { Some(p) }
     }).collect()
 }
+// Character overview (ui.win.UnitInfo), Fardensa bytecode init #15186:
+ // tabContent > character > section > content > portrait > unitView.
+ // Hide the sibling branches of unitView along this exact path. This
+ // also covers the unbound level-up/menu/class labels constructed by
+ // domkit, while preserving the scene and all other overview columns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PreviewVisual {
+    window: usize,
+    object: usize,
+}
+thread_local! {
+    static PREVIEW_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static PREVIEW_HIDDEN: std::cell::RefCell<Vec<PreviewVisual>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+fn preview_parent(api: &HashLinkApi, obj: *mut VDynamic) -> Option<*mut VDynamic> {
+    if !type_inherits_named(unsafe { (*obj).t }, "h2d.Object") { return None; }
+    let p = dyn_get_object(api, obj, hash(api,"parent"), "parent")?;
+    if !type_inherits_named(unsafe { (*p).t }, "h2d.Object") || p == obj { return None; }
+    Some(p)
+}
+fn preview_descends_from(api: &HashLinkApi, mut obj: *mut VDynamic, root: *mut VDynamic) -> bool {
+    for _ in 0..24 {
+        if obj == root { return true; }
+        let Some(p) = preview_parent(api,obj) else { return false; };
+        obj = p;
+    }
+    false
+}
+fn preview_windows(api: &HashLinkApi, game: *mut VDynamic) -> Vec<*mut VDynamic> {
+    let mut owners = Vec::new();
+    if let Some(mode) = dyn_get_object(api,game,hash(api,"mode"),"mode") { owners.push(mode); }
+    for name in ["ui","globalUI"] {
+        if let Some(ui) = dyn_get_object(api,game,hash(api,name),name) { owners.push(ui); }
+    }
+    let mut out = Vec::new();
+    for owner in owners {
+        let mut candidates = battle_visual_array(api,owner,"windows");
+        if let Some(w) = dyn_get_object(api,owner,hash(api,"currentWindow"),"currentWindow") {
+            candidates.push(w);
+        }
+        for w in candidates {
+            if type_inherits_named(unsafe { (*w).t },"ui.win.UnitInfo") && !out.contains(&w) {
+                out.push(w);
+            }
+        }
+    }
+    out
+}
+fn character_preview_visuals(api: &HashLinkApi, window: *mut VDynamic) -> Vec<PreviewVisual> {
+    let Some(view) = dyn_get_object(api,window,hash(api,"unitView"),"unitView") else { return Vec::new(); };
+    if !type_inherits_named(unsafe { (*view).t },"ui.comp.Scene") { return Vec::new(); }
+    let mut path = vec![view];
+    // Exactly four ancestors: portrait, content, section, character.
+    for _ in 0..4 {
+        let Some(parent) = preview_parent(api,*path.last().unwrap()) else { return Vec::new(); };
+        if path.contains(&parent) { return Vec::new(); }
+        path.push(parent);
+    }
+    let root = path[4];
+    // Validate the column from actual bound fields. Never hide a whole
+    // window or another column if a later build changes the hierarchy.
+    let Some(name) = dyn_get_object(api,window,hash(api,"unitName"),"unitName") else { return Vec::new(); };
+    if !preview_descends_from(api,name,root) || preview_descends_from(api,name,view) { return Vec::new(); }
+    if !preview_descends_from(api,root,window) { return Vec::new(); }
+    if let Some(mount) = dyn_get_object(api,window,hash(api,"mountContent"),"mountContent") {
+        if !preview_descends_from(api,mount,root) { return Vec::new(); }
+    }
+    for field in ["healthBars","skillContent","scrollarea","progress_skill","progress","level","xp"] {
+        if let Some(other) = dyn_get_object(api,window,hash(api,field),field) {
+            if preview_descends_from(api,other,root) { return Vec::new(); }
+        }
+    }
+    let mut out = Vec::new();
+    for pair in path.windows(2) {
+        let child = pair[0];
+        let parent = pair[1];
+        let children = battle_visual_array(api,parent,"children");
+        if !children.contains(&child) || children.len()>128 { return Vec::new(); }
+        for sibling in children {
+            if sibling == child || !type_inherits_named(unsafe { (*sibling).t },"h2d.Object") { continue; }
+            if preview_parent(api,sibling) != Some(parent) { continue; }
+            let id = PreviewVisual { window: window as usize, object: sibling as usize };
+            if !out.contains(&id) { out.push(id); }
+        }
+    }
+    out
+}
+fn preview_set_visible(api: &HashLinkApi, obj: *mut VDynamic, visible: bool) -> bool {
+    let key = hash(api,"visible");
+    let Some(ty) = lookup_field_type(unsafe { (*obj).t },key,"visible") else { return false; };
+    if unsafe { (*ty).kind } != 7 { return false; }
+    let old = unsafe { (api.dyn_geti)(obj,key,ty) } != 0;
+    if old == visible { return false; }
+    // Draw visibility only: do not call set_visible, which can reflow
+    // the portrait column and change the size/position of the model.
+    unsafe { (api.dyn_seti)(obj,key,ty,if visible {1} else {0}); }
+    true
+}
+fn restore_character_preview(game: *mut VDynamic) {
+    let old = PREVIEW_HIDDEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    if old.is_empty() { return; }
+    let Ok(api) = resolve_hashlink() else { return; };
+    for window in preview_windows(api,game) {
+        for id in character_preview_visuals(api,window) {
+            if old.contains(&id) { preview_set_visible(api,id.object as *mut VDynamic,true); }
+        }
+    }
+}
+fn update_character_preview(game: *mut VDynamic) {
+    let requested = PREVIEW_TOGGLE_PENDING.swap(false,Ordering::AcqRel);
+    if !requested && !PREVIEW_ACTIVE.with(|s| s.get()) { return; }
+    let Ok(api) = resolve_hashlink() else { return; };
+    let windows = preview_windows(api,game);
+    if windows.is_empty() {
+        PREVIEW_ACTIVE.with(|s| s.set(false));
+        if requested { log_line("F7: no open UnitInfo window; ignored"); }
+        return;
+    }
+    if requested {
+        let enabled = PREVIEW_ACTIVE.with(|s| { let n = !s.get(); s.set(n); n });
+        log_line(&format!("F7: character preview hidden={enabled}"));
+    }
+    if !PREVIEW_ACTIVE.with(|s| s.get()) { return; }
+    let mut hidden = Vec::new();
+    for window in windows {
+        for id in character_preview_visuals(api,window) {
+            if preview_set_visible(api,id.object as *mut VDynamic,false) { hidden.push(id); }
+        }
+    }
+    if requested {
+        log_line(&format!("F7: hid {} character-column overlay branches",hidden.len()));
+    }
+    PREVIEW_HIDDEN.with(|s| *s.borrow_mut() = hidden);
+}
+
 fn push_battle_extra(out: &mut Vec<BattleExtraId>, battle: *mut VDynamic,
     owner: *mut VDynamic, obj: *mut VDynamic, kind: BattleExtraKind) {
     if !out.iter().any(|id| id.object == obj as usize) {
