@@ -464,7 +464,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa viewer proportional render test (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa portrait background and tilt test (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -511,6 +511,9 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
             // Installing it does not activate F8 or change map exploration.
             match resolve_hashlink().and_then(|api| {
                 ensure_fog_bitmap_draw(api)?;
+                if let Err(err)=ensure_preview_render_hooks(api) {
+                    log_line(&format!("F6 optional render hooks: {err}"));
+                }
                 ensure_game_update_detour(api)
             }) {
                 Ok(_) => {
@@ -4697,6 +4700,9 @@ thread_local! {
     static LARGE_PREVIEW_LAYOUT: Cell<Option<LargePreviewLayout>> = const { Cell::new(None) };
     static LARGE_PREVIEW_TEXTURE: Cell<Option<LargePreviewTexture>> = const { Cell::new(None) };
     static LARGE_PREVIEW_DRAW: Cell<Option<LargePreviewDraw>> = const { Cell::new(None) };
+    static LARGE_PREVIEW_BACKGROUND: Cell<usize> = const { Cell::new(0) };
+    static PREVIEW_PITCH_LAST: Cell<i32> = const { Cell::new(0) };
+    static PREVIEW_CAMERA_FAILED: Cell<bool> = const { Cell::new(false) };
     static LARGE_PREVIEW_DRAW_LOGGED: Cell<bool> = const { Cell::new(false) };
     static LARGE_PREVIEW_HIDDEN: std::cell::RefCell<Vec<PreviewVisual>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -4869,6 +4875,7 @@ fn resize_preview_texture(api: &'static HashLinkApi, view: *mut VDynamic, desire
     preview_texture_size(api,view)
 }
 fn restore_large_preview_layout(game: *mut VDynamic) {
+    LARGE_PREVIEW_BACKGROUND.with(|s|s.set(0));
     LARGE_PREVIEW_DRAW.with(|s|s.set(None));
     let layout=LARGE_PREVIEW_LAYOUT.with(|s| s.replace(None));
     let hidden=LARGE_PREVIEW_HIDDEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
@@ -4897,6 +4904,7 @@ fn restore_large_preview_layout(game: *mut VDynamic) {
     }
 }
 fn finish_large_preview(api: &'static HashLinkApi, windows: &[*mut VDynamic]) {
+    LARGE_PREVIEW_BACKGROUND.with(|s|s.set(0));
     LARGE_PREVIEW_DRAW.with(|s|s.set(None));
     let Some(old)=LARGE_PREVIEW_TEXTURE.with(|s| s.replace(None)) else { return; };
     for &window in windows {
@@ -4930,11 +4938,12 @@ fn apply_large_preview(api: &'static HashLinkApi, window: *mut VDynamic) -> Opti
     if preview_number(api,parent,"matB")?.abs()>0.0001 || preview_number(api,parent,"matC")?.abs()>0.0001 { return None; }
     let original=preview_transform(api,root)?;
     if [sw,sh,rw,rh,pa,pd,original[2],original[3]].iter().any(|&v| v<=0.0001) { return None; }
-    // Use a wider actual viewport instead of fitting the original
-    // narrow portrait column by height alone. The visible rectangle
-    // occupies up to 90% of the screen width and 90% of its height.
-    let sx=0.90*sw/(rw*pa);
-    let sy=0.90*sh/(rh*pd);
+    // Preserve the original portrait-column aspect ratio. Fit to
+    // available screen height/width with a single proportional factor.
+    let factor=(0.94*sw/(rw*pa*original[2]))
+        .min(0.94*sh/(rh*pd*original[3]));
+    let sx=original[2]*factor;
+    let sy=original[3]*factor;
     if !(0.1..=8.0).contains(&sx) || !(0.1..=8.0).contains(&sy) { return None; }
     let written=[(sw*0.5-px)/pa-rw*sx*0.5,(sh*0.5-py)/pd-rh*sy*0.5,sx,sy];
     if !written.iter().all(|v| v.is_finite()) { return None; }
@@ -4967,8 +4976,28 @@ fn apply_large_preview(api: &'static HashLinkApi, window: *mut VDynamic) -> Opti
     })));
     LARGE_PREVIEW_DRAW.with(|s|s.set(Some(LargePreviewDraw{
         display:display as usize,
-        rect:[sw*0.05,sh*0.05,visible_w,visible_h],
+        rect:[(sw-visible_w)*0.5,(sh-visible_h)*0.5,visible_w,visible_h],
     })));
+    // Select the largest actual Flow background on the portrait path.
+    // Do not change global alpha, the model material or any other UI.
+    let mut largest=0.0;
+    let mut background=0usize;
+    let mut node=view;
+    for _ in 0..5 {
+        if type_inherits_named(unsafe { (*node).t },"h2d.Flow") {
+            if let Some(bg)=dyn_get_object(api,node,hash(api,"background"),"background") {
+                if type_inherits_named(unsafe { (*bg).t },"h2d.ScaleGrid") {
+                    let area=preview_number(api,bg,"width").unwrap_or(0.0)
+                        *preview_number(api,bg,"height").unwrap_or(0.0);
+                    if area>largest { largest=area; background=bg as usize; }
+                }
+            }
+        }
+        if node==root { break; }
+        let Some(parent)=preview_parent(api,node) else { break; };
+        node=parent;
+    }
+    LARGE_PREVIEW_BACKGROUND.with(|s|s.set(background));
     preview_write_transform(api,root,written);
     LARGE_PREVIEW_LAYOUT.with(|s| s.set(Some(LargePreviewLayout{window:window as usize,root:root as usize,original,written})));
     let mut hidden=Vec::new();
@@ -4989,6 +5018,8 @@ fn update_large_preview(game: *mut VDynamic) {
     if requested {
         LARGE_PREVIEW_FAILED.with(|s|s.set(false));
         LARGE_PREVIEW_DRAW_LOGGED.with(|s|s.set(false));
+        PREVIEW_PITCH_LAST.with(|s|s.set(0));
+        PREVIEW_CAMERA_FAILED.with(|s|s.set(false));
         let enabled=LARGE_PREVIEW_ACTIVE.with(|s|{let v=!s.get()&&!windows.is_empty();s.set(v);v});
         log_line(&format!("F6: large character viewer={enabled}"));
     }
@@ -5073,8 +5104,10 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64) -> O
     let (view,_) = large_preview_parts(api,window)?;
     let (camera,pos,target,_) = scene_camera_vectors(api,view)?;
     let refresh = preview_camera_update_fn(api)?;
-    let model = dyn_get_object(api,window,hash(api,"model"),"model")?;
-    let unit = dyn_get_object(api,window,hash(api,"unit"),"unit")?;
+    // Some civil portraits do not expose a model object on UnitInfo.
+    // The live camera and unit identity suffice to scope the controls.
+    let model = dyn_get_object(api,window,hash(api,"model"),"model").unwrap_or(null_mut());
+    let unit = dyn_get_object(api,window,hash(api,"unit"),"unit").unwrap_or(null_mut());
     let keys = camp_vector_keys(api,pos,target)?;
     let p = camp_read_vector(api,pos,keys);
     let t = camp_read_vector(api,target,keys);
@@ -5100,9 +5133,13 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64) -> O
         let rate=0.65;
         state.yaw=(state.yaw+held_axis(VK_NUMPAD1,VK_NUMPAD3)*rate*dt)
             .rem_euclid(std::f64::consts::TAU);
-        let pitch=held_axis(VK_NUMPAD9,VK_NUMPAD7)*rate*dt;
+        let pitch_axis=held_axis(VK_NUMPAD9,VK_NUMPAD7);
+        let pitch=pitch_axis*rate*dt;
         if pitch!=0.0 {
             state.pitch=(base_pitch+state.pitch+pitch).clamp(-pole,pole)-base_pitch;
+        }
+        if PREVIEW_PITCH_LAST.with(|s|s.replace(pitch_axis as i32))!=pitch_axis as i32 && pitch_axis!=0.0 {
+            log_line(&format!("F6 pitch input: axis={pitch_axis}, dt={dt}, base={base_pitch}, offset={}",state.pitch));
         }
         state.log_zoom=(state.log_zoom-held_axis(VK_NUMPAD_ADD,VK_NUMPAD_SUBTRACT)*rate*dt)
             .clamp(-2.302585092994046,1.6094379124341003);
@@ -5147,7 +5184,11 @@ fn update_preview_freecam(game: *mut VDynamic, dt: f64) {
     let Some(layout)=LARGE_PREVIEW_LAYOUT.with(|s| s.get()) else { return; };
     for window in preview_windows(api,game) {
         if window as usize==layout.window {
-            let _=apply_preview_freecam(api,window,dt);
+            if apply_preview_freecam(api,window,dt).is_none() {
+                if !PREVIEW_CAMERA_FAILED.with(|s|s.replace(true)) {
+                    log_line("F6 freecam: camera or vector fields unavailable");
+                }
+            }
             break;
         }
     }
@@ -5223,6 +5264,111 @@ fn preview_bitmap_matrix(bitmap: *mut VDynamic) -> Option<PreviewBitmapMatrixSco
         log_line(&format!("F6 bitmap draw: tile={tw}x{th} overrides={w:?}/{h:?} actual={bw}x{bh} viewport={:?} matrix={matrix:?}",draw.rect));
     }
     Some(scope)
+}
+
+// Only the selected portrait's existing ScaleGrid is composited
+// several times. Its native texture and frame stay intact, while the
+// underlying world becomes much less visible. No shared texture edits.
+static ORIGINAL_PREVIEW_BACKGROUND_DRAW: AtomicIsize=AtomicIsize::new(0);
+static ORIGINAL_PREVIEW_SCENE_DRAW: AtomicIsize=AtomicIsize::new(0);
+fn ensure_preview_render_hooks(api: &HashLinkApi) -> Result<(),String> {
+    let rt=find_runtime_context(api)?;
+    let mut errors=Vec::new();
+    if ORIGINAL_PREVIEW_BACKGROUND_DRAW.load(Ordering::Acquire)==0 {
+        let result=find_method_site_from_metadata(&rt,"h2d.ScaleGrid","draw")
+            .ok_or_else(||"ScaleGrid.draw not found".to_string())
+            .and_then(|site|install_checked_map_detour(site.start,preview_background_draw as *const c_void,&ORIGINAL_PREVIEW_BACKGROUND_DRAW));
+        match result {
+            Ok(())=>log_line("F6: installed isolated portrait background draw hook"),
+            Err(e)=>errors.push(e),
+        }
+    }
+    if ORIGINAL_PREVIEW_SCENE_DRAW.load(Ordering::Acquire)==0 {
+        let result=find_method_site_from_metadata(&rt,"ui.comp.Scene","draw")
+            .ok_or_else(||"ui.comp.Scene.draw not found".to_string())
+            .and_then(|site|install_checked_map_detour(site.start,preview_scene_draw as *const c_void,&ORIGINAL_PREVIEW_SCENE_DRAW));
+        match result {
+            Ok(())=>log_line("F6: installed isolated preview camera render hook"),
+            Err(e)=>errors.push(e),
+        }
+    }
+    if errors.is_empty(){Ok(())}else{Err(errors.join("; "))}
+}
+unsafe extern "system" fn preview_background_draw(bg:*mut VDynamic,ctx:*mut VDynamic) {
+    let addr=ORIGINAL_PREVIEW_BACKGROUND_DRAW.load(Ordering::Acquire);
+    if addr==0{return;}
+    let original:FogBitmapFn=unsafe{std::mem::transmute(addr)};
+    let repeats=if LARGE_PREVIEW_BACKGROUND.with(|s|s.get())==bg as usize && large_preview_visible(){5}else{1};
+    for _ in 0..repeats {unsafe{original(bg,ctx);}}
+}
+
+// Scene.render calls Camera.update again, which can restore the native
+// prefab's followed pose. Reapply the calculated orbit immediately
+// before rendering, temporarily suppressing only this camera's follow
+// reference. Restore its exact previous pose and reference afterwards.
+type PreviewDynSetP=unsafe extern "C" fn(*mut VDynamic,i32,*mut HlType,*mut c_void);
+static PREVIEW_SET_P:OnceLock<PreviewDynSetP>=OnceLock::new();
+fn preview_set_p()->Option<PreviewDynSetP>{
+    if let Some(&v)=PREVIEW_SET_P.get(){return Some(v);}
+    let module=unsafe{GetModuleHandleW(wide_nul("libhl.dll").as_ptr())};
+    if module.is_null(){return None;}
+    let set:PreviewDynSetP=unsafe{load_export(module,b"hl_dyn_setp\0").ok()?};
+    let _=PREVIEW_SET_P.set(set);
+    Some(set)
+}
+struct PreviewScenePoseScope{
+    api:&'static HashLinkApi,
+    camera:*mut VDynamic,
+    pos:*mut VDynamic,
+    target:*mut VDynamic,
+    keys:[i32;3],
+    p:[f64;3],
+    t:[f64;3],
+    follow:Option<(i32,*mut HlType,*mut c_void,PreviewDynSetP)>,
+}
+impl Drop for PreviewScenePoseScope{
+    fn drop(&mut self){
+        camp_write_vector(self.api,self.pos,self.keys,self.p);
+        camp_write_vector(self.api,self.target,self.keys,self.t);
+        if let Some((key,ty,ptr,set))=self.follow{
+            unsafe{set(self.camera,key,ty,ptr);}
+        }
+    }
+}
+fn preview_scene_pose(view:*mut VDynamic)->Option<PreviewScenePoseScope>{
+    if !large_preview_visible(){return None;}
+    let state=PREVIEW_FREECAM.with(|s|s.get());
+    if state.view!=view as usize{return None;}
+    let applied=state.applied?;
+    let api=resolve_hashlink().ok()?;
+    let (camera,pos,target,_)=scene_camera_vectors(api,view)?;
+    if camera as usize!=state.camera || pos as usize!=applied.pos || target as usize!=applied.target{return None;}
+    let keys=camp_vector_keys(api,pos,target)?;
+    let p=camp_read_vector(api,pos,keys);
+    let t=camp_read_vector(api,target,keys);
+    let key=hash(api,"follow");
+    let ty=lookup_field_type(unsafe{(*camera).t},key,"follow")?;
+    if unsafe{(*ty).kind}!=15{return None;}
+    let ptr=unsafe{(api.dyn_getp)(camera,key,ty)};
+    let follow=if ptr.is_null(){None}else{
+        let set=preview_set_p()?;
+        Some((key,ty,ptr,set))
+    };
+    let scope=PreviewScenePoseScope{api,camera,pos,target,keys,p,t,follow};
+    if let Some((key,ty,_,set))=scope.follow{
+        unsafe{set(camera,key,ty,null_mut());}
+    }
+    camp_write_vector(api,pos,keys,applied.written_pos);
+    camp_write_vector(api,target,keys,applied.written_target);
+    Some(scope)
+}
+unsafe extern "system" fn preview_scene_draw(view:*mut VDynamic,ctx:*mut VDynamic){
+    let addr=ORIGINAL_PREVIEW_SCENE_DRAW.load(Ordering::Acquire);
+    if addr==0{return;}
+    let original:FogBitmapFn=unsafe{std::mem::transmute(addr)};
+    let scope=preview_scene_pose(view);
+    unsafe{original(view,ctx);}
+    drop(scope);
 }
 
 fn push_battle_extra(out: &mut Vec<BattleExtraId>, battle: *mut VDynamic,
