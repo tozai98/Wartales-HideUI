@@ -464,7 +464,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa model-centered viewer and Page keys (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa verified model pivot and independent preview camera (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -5014,6 +5014,7 @@ fn update_large_preview(game: *mut VDynamic) {
         LARGE_PREVIEW_DRAW_LOGGED.with(|s|s.set(false));
         PREVIEW_PITCH_LAST.with(|s|s.set(0));
         PREVIEW_CAMERA_FAILED.with(|s|s.set(false));
+        PREVIEW_RENDER_SCOPE_LOGGED.store(false,Ordering::Relaxed);
         let mode=LARGE_PREVIEW_MODE.with(|s|{
             let v=if s.get()==requested || windows.is_empty(){0}else{requested};
             s.set(v);
@@ -5056,6 +5057,7 @@ struct PreviewFreecam {
     // Stable world-space center of the actual rendered model, captured
     // once per model instance rather than following its animation.
     focus: Option<[f64;3]>,
+    focus_retry: u32,
     pan: [f64;3],
     yaw: f64,
     pitch: f64,
@@ -5180,17 +5182,27 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64, page
         || state.camera != camera as usize || key_held(VK_NUMPAD5) {
         state = PreviewFreecam { window:window as usize,view:view as usize,model:model as usize,
             unit:unit as usize,camera:camera as usize,..PreviewFreecam::default() };
-        if let Some((center,size))=preview_model_focus(api,view,model){
-            let depth=(0..3).map(|i|(p[i]-center[i])*delta[i]/native_distance).sum::<f64>();
-            // Reject invalid/outlying bounds instead of flying the camera
-            // across the scene. The native camera remains the fallback.
-            if depth.is_finite()&&depth>0.001&&depth<100000.0
-                && size<native_distance*20.0 {
-                state.focus=Some(center);
-                log_line(&format!("F6/F7 pivot: model center={center:?} size={size} native target={t:?} depth={depth}"));
+        PREVIEW_FREECAM.with(|s| s.set(state));
+    }
+    // A window can be opened before its model and world-space bounds
+    // are fully initialized. Retry every 30 frames until measured.
+    // Log the fallback explicitly rather than silently orbiting a prefab.
+    if state.focus.is_none() {
+        if state.focus_retry % 30 == 0 {
+            if let Some((center,size))=preview_model_focus(api,view,model){
+                let depth=(0..3).map(|i|(p[i]-center[i])*delta[i]/native_distance).sum::<f64>();
+                if depth.is_finite()&&depth>0.001&&depth<100000.0
+                    && size<native_distance*20.0 {
+                    state.focus=Some(center);
+                    log_line(&format!("F6/F7 pivot verified: center={center:?} size={size} native target={t:?} depth={depth} camera={p:?}"));
+                } else if state.focus_retry==0 {
+                    log_line(&format!("F6/F7 pivot rejected: center={center:?} size={size} depth={depth} native radius={native_distance}"));
+                }
+            } else if state.focus_retry==0 {
+                log_line("F6/F7 pivot unavailable: waiting for valid live model bounds");
             }
         }
-        PREVIEW_FREECAM.with(|s| s.set(state));
+        state.focus_retry=state.focus_retry.wrapping_add(1);
     }
     let focus=state.focus.unwrap_or(t);
     // Keep the original viewing direction, but measure orbit radius at
@@ -5242,13 +5254,22 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64, page
         let offset=[radius*cp*cy,radius*cp*sy,radius*sp];
         let pos_out=std::array::from_fn(|i| target_out[i]+offset[i]);
         if !pos_out.iter().chain(target_out.iter()).all(|v| v.is_finite()) { return None; }
-        camp_write_vector(api,target,keys,target_out);
-        camp_write_vector(api,pos,keys,pos_out);
-        unsafe { refresh(camera); }
-        state.applied=Some(CampApplied {
-            pos:pos as usize,target:target as usize,base_pos:p,base_target:t,
-            written_pos:pos_out,written_target:target_out,
-        });
+        // Camera.update #29310 first copies follow.pos/target from
+        // the portrait prefab. Suppress that copy before refreshing.
+        // Leave the native camera alone if the typed follow guard
+        // cannot be acquired.
+        if let Some(follow)=PreviewFollowGuard::begin(api,camera) {
+            camp_write_vector(api,target,keys,target_out);
+            camp_write_vector(api,pos,keys,pos_out);
+            unsafe { refresh(camera); }
+            drop(follow);
+            state.applied=Some(CampApplied {
+                pos:pos as usize,target:target as usize,base_pos:p,base_target:t,
+                written_pos:pos_out,written_target:target_out,
+            });
+        } else if !PREVIEW_CAMERA_FAILED.with(|s|s.replace(true)) {
+            log_line("F6/F7 freecam: camera follow guard unavailable; native camera retained");
+        }
     }
     PREVIEW_FREECAM.with(|s| s.set(state));
     Some(())
@@ -5349,6 +5370,8 @@ fn preview_bitmap_matrix(bitmap: *mut VDynamic) -> Option<PreviewBitmapMatrixSco
 // underlying world becomes much less visible. No shared texture edits.
 static ORIGINAL_PREVIEW_BACKGROUND_DRAW: AtomicIsize=AtomicIsize::new(0);
 static ORIGINAL_PREVIEW_SCENE_DRAW: AtomicIsize=AtomicIsize::new(0);
+static ORIGINAL_PREVIEW_SCENE_RENDER: AtomicIsize=AtomicIsize::new(0);
+static PREVIEW_RENDER_SCOPE_LOGGED: AtomicBool=AtomicBool::new(false);
 fn ensure_preview_render_hooks(api: &HashLinkApi) -> Result<(),String> {
     let rt=find_runtime_context(api)?;
     let mut errors=Vec::new();
@@ -5361,13 +5384,26 @@ fn ensure_preview_render_hooks(api: &HashLinkApi) -> Result<(),String> {
             Err(e)=>errors.push(e),
         }
     }
-    if ORIGINAL_PREVIEW_SCENE_DRAW.load(Ordering::Acquire)==0 {
+    if ORIGINAL_PREVIEW_SCENE_DRAW.load(Ordering::Acquire)==0
+        && ORIGINAL_PREVIEW_SCENE_RENDER.load(Ordering::Acquire)==0 {
+        // Prefer the dedicated 2D preview draw method. If its entry
+        // cannot be safely relocated, use the actual 3D render method
+        // with an exact scene identity guard. Never install both.
         let result=find_method_site_from_metadata(&rt,"ui.comp.Scene","draw")
             .ok_or_else(||"ui.comp.Scene.draw not found".to_string())
             .and_then(|site|install_checked_map_detour(site.start,preview_scene_draw as *const c_void,&ORIGINAL_PREVIEW_SCENE_DRAW));
         match result {
-            Ok(())=>log_line("F6: installed isolated preview camera render hook"),
-            Err(e)=>errors.push(e),
+            Ok(())=>log_line("F6/F7: installed isolated preview camera draw hook"),
+            Err(e)=>{
+                log_line(&format!("F6/F7 preview draw hook unavailable: {e}"));
+                let fallback=find_method_site_from_metadata(&rt,"h3d.scene.Scene","render")
+                    .ok_or_else(||"Scene.render not found".to_string())
+                    .and_then(|site|install_checked_map_detour(site.start,preview_scene_render as *const c_void,&ORIGINAL_PREVIEW_SCENE_RENDER));
+                match fallback {
+                    Ok(())=>log_line("F6/F7: installed guarded Scene.render fallback"),
+                    Err(e)=>errors.push(e),
+                }
+            }
         }
     }
     if errors.is_empty(){Ok(())}else{Err(errors.join("; "))}
@@ -5394,6 +5430,59 @@ fn preview_set_p()->Option<PreviewDynSetP>{
     let _=PREVIEW_SET_P.set(set);
     Some(set)
 }
+// Pin the temporarily detached virtual follow object in the HashLink
+// GC while native camera update/render can allocate. Both GC root
+// exports are present in the supplied libhl.dll. All calls are on the
+// game/render thread, and the original pointer is restored by Drop.
+type PreviewGcRootFn=unsafe extern "C" fn(*mut c_void);
+static PREVIEW_GC_ROOT_FNS:OnceLock<(PreviewGcRootFn,PreviewGcRootFn)>=OnceLock::new();
+fn preview_gc_root_fns()->Option<(PreviewGcRootFn,PreviewGcRootFn)>{
+    if let Some(&v)=PREVIEW_GC_ROOT_FNS.get(){return Some(v);}
+    let module=unsafe{GetModuleHandleW(wide_nul("libhl.dll").as_ptr())};
+    if module.is_null(){return None;}
+    let add:PreviewGcRootFn=unsafe{load_export(module,b"hl_add_root\0").ok()?};
+    let remove:PreviewGcRootFn=unsafe{load_export(module,b"hl_remove_root\0").ok()?};
+    let _=PREVIEW_GC_ROOT_FNS.set((add,remove));
+    Some((add,remove))
+}
+struct PreviewFollowGuard{
+    camera:*mut VDynamic,
+    key:i32,
+    ty:*mut HlType,
+    saved:Option<Box<*mut c_void>>,
+    set:PreviewDynSetP,
+    remove:Option<PreviewGcRootFn>,
+}
+impl PreviewFollowGuard{
+    fn begin(api:&HashLinkApi,camera:*mut VDynamic)->Option<Self>{
+        let key=hash(api,"follow");
+        let ty=lookup_field_type(unsafe{(*camera).t},key,"follow")?;
+        if unsafe{(*ty).kind}!=15{return None;}
+        let set=preview_set_p()?;
+        let ptr=unsafe{(api.dyn_getp)(camera,key,ty)};
+        let mut guard=Self{camera,key,ty,saved:None,set,remove:None};
+        if !ptr.is_null(){
+            let (add,remove)=preview_gc_root_fns()?;
+            let mut root=Box::new(ptr);
+            unsafe{add((&mut *root as *mut *mut c_void).cast());}
+            guard.saved=Some(root);
+            guard.remove=Some(remove);
+            unsafe{set(camera,key,ty,null_mut());}
+            if !unsafe{(api.dyn_getp)(camera,key,ty)}.is_null(){return None;}
+        }
+        Some(guard)
+    }
+}
+impl Drop for PreviewFollowGuard{
+    fn drop(&mut self){
+        if let Some(mut root)=self.saved.take(){
+            unsafe{(self.set)(self.camera,self.key,self.ty,*root);}
+            if let Some(remove)=self.remove{
+                unsafe{remove((&mut *root as *mut *mut c_void).cast());}
+            }
+        }
+    }
+}
 struct PreviewScenePoseScope{
     api:&'static HashLinkApi,
     camera:*mut VDynamic,
@@ -5402,15 +5491,21 @@ struct PreviewScenePoseScope{
     keys:[i32;3],
     p:[f64;3],
     t:[f64;3],
-    follow:Option<(i32,*mut HlType,*mut c_void,PreviewDynSetP)>,
+    projection:Option<[f64;2]>,
+    follow:Option<PreviewFollowGuard>,
+    refresh:CameraMatrixUpdateFn,
 }
 impl Drop for PreviewScenePoseScope{
     fn drop(&mut self){
         camp_write_vector(self.api,self.pos,self.keys,self.p);
         camp_write_vector(self.api,self.target,self.keys,self.t);
-        if let Some((key,ty,ptr,set))=self.follow{
-            unsafe{set(self.camera,key,ty,ptr);}
+        if let Some([x,y])=self.projection{
+            write_number_field(self.api,self.camera,hash(self.api,"viewX"),x);
+            write_number_field(self.api,self.camera,hash(self.api,"viewY"),y);
         }
+        // Restore the prefab reference before regenerating its matrix.
+        drop(self.follow.take());
+        unsafe{(self.refresh)(self.camera);}
     }
 }
 fn preview_scene_pose(view:*mut VDynamic)->Option<PreviewScenePoseScope>{
@@ -5422,22 +5517,27 @@ fn preview_scene_pose(view:*mut VDynamic)->Option<PreviewScenePoseScope>{
     let (camera,pos,target,_)=scene_camera_vectors(api,view)?;
     if camera as usize!=state.camera || pos as usize!=applied.pos || target as usize!=applied.target{return None;}
     let keys=camp_vector_keys(api,pos,target)?;
+    let refresh=preview_camera_update_fn(api)?;
     let p=camp_read_vector(api,pos,keys);
     let t=camp_read_vector(api,target,keys);
-    let key=hash(api,"follow");
-    let ty=lookup_field_type(unsafe{(*camera).t},key,"follow")?;
-    if unsafe{(*ty).kind}!=15{return None;}
-    let ptr=unsafe{(api.dyn_getp)(camera,key,ty)};
-    let follow=if ptr.is_null(){None}else{
-        let set=preview_set_p()?;
-        Some((key,ty,ptr,set))
-    };
-    let scope=PreviewScenePoseScope{api,camera,pos,target,keys,p,t,follow};
-    if let Some((key,ty,_,set))=scope.follow{
-        unsafe{set(camera,key,ty,null_mut());}
+    let projection=if state.focus.is_some(){
+        preview_number(api,camera,"viewX").zip(preview_number(api,camera,"viewY")).map(|(x,y)|[x,y])
+    }else{None};
+    let follow=PreviewFollowGuard::begin(api,camera)?;
+    let scope=PreviewScenePoseScope{api,camera,pos,target,keys,p,t,projection,follow:Some(follow),refresh};
+    if scope.projection.is_some(){
+        // Authored off-axis projection can displace an otherwise
+        // correctly centered model. Center only the custom view.
+        write_number_field(api,camera,hash(api,"viewX"),0.0);
+        write_number_field(api,camera,hash(api,"viewY"),0.0);
     }
     camp_write_vector(api,pos,keys,applied.written_pos);
     camp_write_vector(api,target,keys,applied.written_target);
+    unsafe{refresh(camera);}
+    if !PREVIEW_RENDER_SCOPE_LOGGED.swap(true,Ordering::Relaxed){
+        log_line(&format!("F6/F7 render scope active: focus={:?}, camera={:?}, target={:?}, projection={projection:?}",
+            state.focus,camp_read_vector(api,pos,keys),camp_read_vector(api,target,keys)));
+    }
     Some(scope)
 }
 unsafe extern "system" fn preview_scene_draw(view:*mut VDynamic,ctx:*mut VDynamic){
@@ -5446,6 +5546,23 @@ unsafe extern "system" fn preview_scene_draw(view:*mut VDynamic,ctx:*mut VDynami
     let original:FogBitmapFn=unsafe{std::mem::transmute(addr)};
     let scope=preview_scene_pose(view);
     unsafe{original(view,ctx);}
+    drop(scope);
+}
+unsafe extern "system" fn preview_scene_render(scene:*mut VDynamic,engine:*mut VDynamic){
+    let addr=ORIGINAL_PREVIEW_SCENE_RENDER.load(Ordering::Acquire);
+    if addr==0{return;}
+    let original:FogBitmapFn=unsafe{std::mem::transmute(addr)};
+    let scope=(||{
+        if !large_preview_visible(){return None;}
+        let state=PREVIEW_FREECAM.with(|s|s.get());
+        if state.view==0||state.applied.is_none(){return None;}
+        let api=resolve_hashlink().ok()?;
+        let view=state.view as *mut VDynamic;
+        let live_scene=dyn_get_object(api,view,hash(api,"s3d"),"s3d")?;
+        if live_scene!=scene{return None;}
+        preview_scene_pose(view)
+    })();
+    unsafe{original(scene,engine);}
     drop(scope);
 }
 
