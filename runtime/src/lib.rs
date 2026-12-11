@@ -464,7 +464,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa viewer viewport fix (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa viewer proportional render test (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -507,7 +507,12 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
     let mut msg: MSG = zeroed();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
         if msg.message == WM_HOTKEY && msg.wParam == LARGE_PREVIEW_HOTKEY_ID as usize {
-            match resolve_hashlink().and_then(ensure_game_update_detour) {
+            // Share the existing Bitmap.draw hook with the map fog filter.
+            // Installing it does not activate F8 or change map exploration.
+            match resolve_hashlink().and_then(|api| {
+                ensure_fog_bitmap_draw(api)?;
+                ensure_game_update_detour(api)
+            }) {
                 Ok(_) => {
                     DETOUR_INSTALLED.store(true, Ordering::Release);
                     LARGE_PREVIEW_PENDING.store(true, Ordering::Release);
@@ -4258,7 +4263,11 @@ unsafe extern "system" fn fog_bitmap_detour(bitmap: *mut VDynamic, ctx: *mut VDy
             }
         }
     }
+    // The optional viewer matrix affects only its live portrait bitmap
+    // and restores it immediately. Fog suppression above is unchanged.
+    let preview_scope=preview_bitmap_matrix(bitmap);
     unsafe { original(bitmap, ctx); }
+    drop(preview_scope);
 }
 
 
@@ -4676,13 +4685,19 @@ struct LargePreviewTexture {
     view: usize,
     display: usize,
     original: [f64;4],
-    written: [f64;4],
     native_size: [i32;2],
+}
+#[derive(Clone, Copy)]
+struct LargePreviewDraw {
+    display: usize,
+    rect: [f64;4],
 }
 thread_local! {
     static LARGE_PREVIEW_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static LARGE_PREVIEW_LAYOUT: Cell<Option<LargePreviewLayout>> = const { Cell::new(None) };
     static LARGE_PREVIEW_TEXTURE: Cell<Option<LargePreviewTexture>> = const { Cell::new(None) };
+    static LARGE_PREVIEW_DRAW: Cell<Option<LargePreviewDraw>> = const { Cell::new(None) };
+    static LARGE_PREVIEW_DRAW_LOGGED: Cell<bool> = const { Cell::new(false) };
     static LARGE_PREVIEW_HIDDEN: std::cell::RefCell<Vec<PreviewVisual>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static LARGE_PREVIEW_FAILED: Cell<bool> = const { Cell::new(false) };
@@ -4854,6 +4869,7 @@ fn resize_preview_texture(api: &'static HashLinkApi, view: *mut VDynamic, desire
     preview_texture_size(api,view)
 }
 fn restore_large_preview_layout(game: *mut VDynamic) {
+    LARGE_PREVIEW_DRAW.with(|s|s.set(None));
     let layout=LARGE_PREVIEW_LAYOUT.with(|s| s.replace(None));
     let hidden=LARGE_PREVIEW_HIDDEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
     if layout.is_none() && hidden.is_empty() { return; }
@@ -4861,9 +4877,18 @@ fn restore_large_preview_layout(game: *mut VDynamic) {
     for window in preview_windows(api,game) {
         let Some((_,root))=large_preview_parts(api,window) else { continue; };
         if let Some(old)=layout {
-            if old.window==window as usize && old.root==root as usize
-                && preview_transform(api,root).map_or(false,|v| preview_matches(v,old.written)) {
-                preview_write_transform(api,root,old.original);
+            if old.window==window as usize && old.root==root as usize {
+                // Flow can reset x/y during reflow while leaving scale
+                // untouched. Restore each coordinate independently so
+                // scale cannot accumulate or leak to the normal overview.
+                if let Some(mut now)=preview_transform(api,root) {
+                    for i in 0..4 {
+                        if (now[i]-old.written[i]).abs()<0.00001 || i>=2 {
+                            now[i]=old.original[i];
+                        }
+                    }
+                    preview_write_transform(api,root,now);
+                }
             }
         }
         for id in large_preview_siblings(api,window,root) {
@@ -4872,6 +4897,7 @@ fn restore_large_preview_layout(game: *mut VDynamic) {
     }
 }
 fn finish_large_preview(api: &'static HashLinkApi, windows: &[*mut VDynamic]) {
+    LARGE_PREVIEW_DRAW.with(|s|s.set(None));
     let Some(old)=LARGE_PREVIEW_TEXTURE.with(|s| s.replace(None)) else { return; };
     for &window in windows {
         if old.window!=window as usize { continue; }
@@ -4879,10 +4905,9 @@ fn finish_large_preview(api: &'static HashLinkApi, windows: &[*mut VDynamic]) {
         if old.view!=view as usize { continue; }
         let Some(display)=dyn_get_object(api,view,hash(api,"display"),"display") else { continue; };
         if old.display!=display as usize { continue; }
-        if let Some((_,inner))=preview_inner_size(api,view) {
-            let _=resize_preview_texture(api,view,inner);
-        }
-        preview_write_transform(api,display,old.original);
+        let _=resize_preview_texture(api,view,old.native_size);
+        // F6 no longer modifies the bitmap's local position or scale.
+        // Leave those under the control of the native Flow layout.
     }
 }
 fn apply_large_preview(api: &'static HashLinkApi, window: *mut VDynamic) -> Option<()> {
@@ -4931,26 +4956,18 @@ fn apply_large_preview(api: &'static HashLinkApi, window: *mut VDynamic) -> Opti
     let desired=[(visible_w*density).round() as i32,(visible_h*density).round() as i32];
     let actual=resize_preview_texture(api,view,desired)?;
     if actual.iter().any(|&v| !(32..=4096).contains(&v)) { return None; }
-    // Fill the portrait with the new texture. Center relative to the
-    // model column, compensating for all inherited transforms. Do not
-    // keep the original (smaller) bitmap rectangle or its old position.
-    let mut local=view;
-    let mut offset=[0.0,0.0];
-    let mut inherited=[1.0,1.0];
-    for _ in 0..4 {
-        let v=preview_transform(api,local)?;
-        offset=[v[0]+offset[0]*v[2],v[1]+offset[1]*v[3]];
-        inherited=[inherited[0]*v[2],inherited[1]*v[3]];
-        local=preview_parent(api,local)?;
-    }
-    if local!=root || inherited.iter().any(|&v| v<=0.0001 || !v.is_finite()) { return None; }
-    let display_out=[-offset[0]/inherited[0],-offset[1]/inherited[1],
-        rw/(actual[0] as f64*inherited[0]),rh/(actual[1] as f64*inherited[1])];
-    if !display_out.iter().all(|v| v.is_finite()) { return None; }
-    preview_write_transform(api,display,display_out);
+    // Do not resize or reposition the native bitmap via Flow transforms:
+    // Bitmap.draw may use explicit width/height instead of texture size,
+    // and Flow may overwrite its local coordinates during sync. Override
+    // only its absolute draw matrix, for exactly one draw call.
+    let native_size=previous.map_or(inner,|s|s.native_size);
     LARGE_PREVIEW_TEXTURE.with(|s| s.set(Some(LargePreviewTexture{
         window:window as usize,view:view as usize,display:display as usize,
-        original:base,written:display_out,native_size:inner,
+        original:base,native_size,
+    })));
+    LARGE_PREVIEW_DRAW.with(|s|s.set(Some(LargePreviewDraw{
+        display:display as usize,
+        rect:[sw*0.05,sh*0.05,visible_w,visible_h],
     })));
     preview_write_transform(api,root,written);
     LARGE_PREVIEW_LAYOUT.with(|s| s.set(Some(LargePreviewLayout{window:window as usize,root:root as usize,original,written})));
@@ -4960,7 +4977,7 @@ fn apply_large_preview(api: &'static HashLinkApi, window: *mut VDynamic) -> Opti
     }
     LARGE_PREVIEW_HIDDEN.with(|s| *s.borrow_mut()=hidden);
     if old_texture.is_none() {
-        log_line(&format!("F6 viewer: logical screen={sw}x{sh}, viewport={visible_w}x{visible_h}, native texture={actual:?} (was {inner:?}), bitmap={display_out:?}, column={written:?}"));
+        log_line(&format!("F6 viewer: logical screen={sw}x{sh}, viewport={visible_w}x{visible_h}, native texture={actual:?} (was {inner:?}), column={written:?}"));
     }
     Some(())
 }
@@ -4971,6 +4988,7 @@ fn update_large_preview(game: *mut VDynamic) {
     let windows=preview_windows(api,game);
     if requested {
         LARGE_PREVIEW_FAILED.with(|s|s.set(false));
+        LARGE_PREVIEW_DRAW_LOGGED.with(|s|s.set(false));
         let enabled=LARGE_PREVIEW_ACTIVE.with(|s|{let v=!s.get()&&!windows.is_empty();s.set(v);v});
         log_line(&format!("F6: large character viewer={enabled}"));
     }
@@ -5133,6 +5151,78 @@ fn update_preview_freecam(game: *mut VDynamic, dt: f64) {
             break;
         }
     }
+}
+
+// h2d.Bitmap.draw (17744) uses the tile's native dimensions unless
+// its nullable width/height properties are set. In that case it
+// computes a temporary rectangle, preserving aspect if only one
+// override is supplied. Mirror exactly that sizing calculation.
+fn preview_bitmap_dimension(api: &HashLinkApi, obj: *mut VDynamic, name: &str) -> Option<Option<f64>> {
+    let key=hash(api,name);
+    let ty=lookup_field_type(unsafe { (*obj).t },key,name)?;
+    if unsafe { (*ty).kind }!=19 { return None; }
+    let raw=unsafe { (api.dyn_getp)(obj,key,ty) };
+    if raw.is_null() { return Some(None); }
+    let value=unsafe { (api.dyn_getd)(obj,key) };
+    if !value.is_finite() || value<=0.0 { return None; }
+    Some(Some(value))
+}
+struct PreviewBitmapMatrixScope {
+    api: &'static HashLinkApi,
+    bitmap: *mut VDynamic,
+    keys: [i32;6],
+    original: [f64;6],
+}
+impl Drop for PreviewBitmapMatrixScope {
+    fn drop(&mut self) {
+        for (key,value) in self.keys.into_iter().zip(self.original) {
+            write_number_field(self.api,self.bitmap,key,value);
+        }
+    }
+}
+fn preview_bitmap_matrix(bitmap: *mut VDynamic) -> Option<PreviewBitmapMatrixScope> {
+    let draw=LARGE_PREVIEW_DRAW.with(|s|s.get())?;
+    if bitmap.is_null() || draw.display!=bitmap as usize { return None; }
+    let api=resolve_hashlink().ok()?;
+    if !type_inherits_named(unsafe { (*bitmap).t },"h2d.Bitmap") { return None; }
+    let tile=dyn_get_object(api,bitmap,hash(api,"tile"),"tile")?;
+    if !type_inherits_named(unsafe { (*tile).t },"h2d.Tile") { return None; }
+    let tw=preview_number(api,tile,"width")?;
+    let th=preview_number(api,tile,"height")?;
+    let dx=preview_number(api,tile,"dx")?;
+    let dy=preview_number(api,tile,"dy")?;
+    if tw<=0.0 || th<=0.0 { return None; }
+    let w=preview_bitmap_dimension(api,bitmap,"width")?;
+    let h=preview_bitmap_dimension(api,bitmap,"height")?;
+    let bw=w.unwrap_or_else(|| h.map_or(tw,|h|tw*h/th));
+    let bh=h.unwrap_or_else(|| w.map_or(th,|w|th*w/tw));
+    if bw<=0.0 || bh<=0.0 { return None; }
+    // Fit the actual render texture aspect inside the intended viewport.
+    // The local bitmap may have different width and height overrides;
+    // compensate for those rather than stretching the 3D image.
+    let [x,y,vw,vh]=draw.rect;
+    let fit=(vw/tw).min(vh/th);
+    let dw=tw*fit;
+    let dh=th*fit;
+    let sx=dw/bw;
+    let sy=dh/bh;
+    let names=["matA","matB","matC","matD","absX","absY"];
+    let keys=names.map(|name|hash(api,name));
+    let original=[
+        preview_number(api,bitmap,names[0])?,preview_number(api,bitmap,names[1])?,
+        preview_number(api,bitmap,names[2])?,preview_number(api,bitmap,names[3])?,
+        preview_number(api,bitmap,names[4])?,preview_number(api,bitmap,names[5])?,
+    ];
+    let matrix=[sx,0.0,0.0,sy,x+(vw-dw)*0.5-dx*sx,y+(vh-dh)*0.5-dy*sy];
+    if !matrix.iter().all(|v|v.is_finite()) { return None; }
+    let scope=PreviewBitmapMatrixScope{api,bitmap,keys,original};
+    for (key,value) in keys.into_iter().zip(matrix) {
+        write_number_field(api,bitmap,key,value);
+    }
+    if !LARGE_PREVIEW_DRAW_LOGGED.with(|s|s.replace(true)) {
+        log_line(&format!("F6 bitmap draw: tile={tw}x{th} overrides={w:?}/{h:?} actual={bw}x{bh} viewport={:?} matrix={matrix:?}",draw.rect));
+    }
+    Some(scope)
 }
 
 fn push_battle_extra(out: &mut Vec<BattleExtraId>, battle: *mut VDynamic,
