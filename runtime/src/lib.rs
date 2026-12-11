@@ -464,7 +464,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa large character viewer test (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa large character viewer freecam test (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -638,6 +638,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         return;
     }
 
+    restore_preview_freecam(game);
     restore_large_preview_layout(game);
     restore_character_preview(game);
     let toggle_requested = PENDING_TOGGLE.swap(false, Ordering::AcqRel);
@@ -674,6 +675,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         }
         original(game, dt);
         update_large_preview(game);
+        update_preview_freecam(game, dt);
         update_character_preview(game);
         match restore_tavern_hidden_state(game) {
             Ok(changed) if changed > 0 => log_line(&format!("restored {changed} Tavern target(s)")),
@@ -705,6 +707,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
     original(game, dt);
     drop(battle_scope);
     update_large_preview(game);
+        update_preview_freecam(game, dt);
     update_character_preview(game);
 
     let keep_hidden = hidden_active();
@@ -4940,6 +4943,148 @@ fn update_large_preview(game: *mut VDynamic) {
             log_line("F6 viewer: layout or native texture resize unavailable; retaining normal view");
         }
         finish_large_preview(api,&windows);
+    }
+}
+
+// The UnitInfo unitView owns its own h3d.scene.Scene (s3d).
+// Only move that scene's camera after native update/layout. Restore the
+// exact previous pose before the next game update, preserving native
+// animations and model rebuilds, and never write to the model/prefab.
+#[derive(Clone, Copy, Default)]
+struct PreviewFreecam {
+    window: usize,
+    view: usize,
+    model: usize,
+    unit: usize,
+    camera: usize,
+    pan: [f64;3],
+    yaw: f64,
+    pitch: f64,
+    log_zoom: f64,
+    applied: Option<CampApplied>,
+}
+thread_local! {
+    static PREVIEW_FREECAM: Cell<PreviewFreecam> = Cell::new(PreviewFreecam::default());
+}
+static PREVIEW_CAMERA_MATRIX: OnceLock<usize> = OnceLock::new();
+fn preview_camera_update_fn(api: &HashLinkApi) -> Option<CameraMatrixUpdateFn> {
+    if let Some(&addr) = PREVIEW_CAMERA_MATRIX.get() {
+        return Some(unsafe { std::mem::transmute(addr) });
+    }
+    let rt = find_runtime_context(api).ok()?;
+    let site = find_method_site_from_metadata(&rt,"h3d.Camera","update")?;
+    let _ = PREVIEW_CAMERA_MATRIX.set(site.start);
+    Some(unsafe { std::mem::transmute(site.start) })
+}
+fn restore_preview_freecam(game: *mut VDynamic) {
+    let mut state = PREVIEW_FREECAM.with(|s| s.get());
+    let Some(applied) = state.applied.take() else { return; };
+    PREVIEW_FREECAM.with(|s| s.set(state));
+    let Ok(api) = resolve_hashlink() else { return; };
+    for window in preview_windows(api,game) {
+        if window as usize != state.window { continue; }
+        let Some((view,_)) = large_preview_parts(api,window) else { continue; };
+        if view as usize != state.view { continue; }
+        let Some((camera,pos,target,_)) = scene_camera_vectors(api,view) else { continue; };
+        if camera as usize != state.camera || pos as usize != applied.pos
+            || target as usize != applied.target { continue; }
+        let Some(keys) = camp_vector_keys(api,pos,target) else { continue; };
+        let Some(refresh) = preview_camera_update_fn(api) else { continue; };
+        let p = camp_read_vector(api,pos,keys);
+        let t = camp_read_vector(api,target,keys);
+        let mut changed = false;
+        if preview_matches(p,applied.written_pos) {
+            camp_write_vector(api,pos,keys,applied.base_pos);
+            changed = true;
+        }
+        if preview_matches(t,applied.written_target) {
+            camp_write_vector(api,target,keys,applied.base_target);
+            changed = true;
+        }
+        if changed { unsafe { refresh(camera); } }
+    }
+}
+fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64) -> Option<()> {
+    let (view,_) = large_preview_parts(api,window)?;
+    let (camera,pos,target,_) = scene_camera_vectors(api,view)?;
+    let refresh = preview_camera_update_fn(api)?;
+    let model = dyn_get_object(api,window,hash(api,"model"),"model")?;
+    let unit = dyn_get_object(api,window,hash(api,"unit"),"unit")?;
+    let keys = camp_vector_keys(api,pos,target)?;
+    let p = camp_read_vector(api,pos,keys);
+    let t = camp_read_vector(api,target,keys);
+    if !p.iter().chain(t.iter()).all(|v| v.is_finite()) { return None; }
+    let delta = std::array::from_fn::<_,3,_>(|i| p[i]-t[i]);
+    let distance = delta.iter().map(|v| v*v).sum::<f64>().sqrt();
+    if !distance.is_finite() || !(0.001..=100000.0).contains(&distance) { return None; }
+    let mut state = PREVIEW_FREECAM.with(|s| s.get());
+    if state.window != window as usize || state.view != view as usize
+        || state.model != model as usize || state.unit != unit as usize
+        || state.camera != camera as usize || key_held(VK_NUMPAD5) {
+        state = PreviewFreecam { window:window as usize,view:view as usize,model:model as usize,
+            unit:unit as usize,camera:camera as usize,..PreviewFreecam::default() };
+        PREVIEW_FREECAM.with(|s| s.set(state));
+        if key_held(VK_NUMPAD5) { return Some(()); }
+    }
+    let base_yaw = delta[1].atan2(delta[0]);
+    let base_pitch = (delta[2]/distance).clamp(-1.0,1.0).asin();
+    let pole = std::f64::consts::FRAC_PI_2-0.001;
+    if !key_held(VK_NUMPAD0) && dt.is_finite() && dt>0.0 {
+        let dt=dt.min(0.1);
+        // Inspection speed is scaled for a small portrait scene.
+        let rate=0.65;
+        state.yaw=(state.yaw+held_axis(VK_NUMPAD1,VK_NUMPAD3)*rate*dt)
+            .rem_euclid(std::f64::consts::TAU);
+        let pitch=held_axis(VK_NUMPAD9,VK_NUMPAD7)*rate*dt;
+        if pitch!=0.0 {
+            state.pitch=(base_pitch+state.pitch+pitch).clamp(-pole,pole)-base_pitch;
+        }
+        state.log_zoom=(state.log_zoom-held_axis(VK_NUMPAD_ADD,VK_NUMPAD_SUBTRACT)*rate*dt)
+            .clamp(-2.302585092994046,1.6094379124341003);
+        let x=held_axis(VK_NUMPAD6,VK_NUMPAD4);
+        let y=held_axis(VK_NUMPAD8,VK_NUMPAD2);
+        let z=held_axis(VK_PAGE_UP,VK_PAGE_DOWN);
+        let (sy,cy)=(base_yaw+state.yaw).sin_cos();
+        // Z-up, viewing toward the pivot: right=(-sin,cos,0);
+        // forward=(-cos,-sin,0). Keep PageUp/Down independent.
+        let norm=(x*x+y*y+z*z).sqrt().max(1.0);
+        let step=distance*state.log_zoom.exp()*rate*dt/norm;
+        let limit=(distance*10.0).clamp(0.01,100000.0);
+        state.pan[0]=(state.pan[0]+(-x*sy-y*cy)*step).clamp(-limit,limit);
+        state.pan[1]=(state.pan[1]+(x*cy-y*sy)*step).clamp(-limit,limit);
+        state.pan[2]=(state.pan[2]+z*step).clamp(-limit,limit);
+    }
+    if state.yaw!=0.0 || state.pitch!=0.0 || state.log_zoom!=0.0 || state.pan!=[0.0;3] {
+        let radius=distance*state.log_zoom.exp();
+        let (sy,cy)=(base_yaw+state.yaw).sin_cos();
+        let (sp,cp)=(base_pitch+state.pitch).clamp(-pole,pole).sin_cos();
+        let target_out=std::array::from_fn(|i| t[i]+state.pan[i]);
+        let offset=[radius*cp*cy,radius*cp*sy,radius*sp];
+        let pos_out=std::array::from_fn(|i| target_out[i]+offset[i]);
+        if !pos_out.iter().chain(target_out.iter()).all(|v| v.is_finite()) { return None; }
+        camp_write_vector(api,target,keys,target_out);
+        camp_write_vector(api,pos,keys,pos_out);
+        unsafe { refresh(camera); }
+        state.applied=Some(CampApplied {
+            pos:pos as usize,target:target as usize,base_pos:p,base_target:t,
+            written_pos:pos_out,written_target:target_out,
+        });
+    }
+    PREVIEW_FREECAM.with(|s| s.set(state));
+    Some(())
+}
+fn update_preview_freecam(game: *mut VDynamic, dt: f64) {
+    if !large_preview_visible() {
+        PREVIEW_FREECAM.with(|s| s.set(PreviewFreecam::default()));
+        return;
+    }
+    let Ok(api)=resolve_hashlink() else { return; };
+    let Some(layout)=LARGE_PREVIEW_LAYOUT.with(|s| s.get()) else { return; };
+    for window in preview_windows(api,game) {
+        if window as usize==layout.window {
+            let _=apply_preview_freecam(api,window,dt);
+            break;
+        }
     }
 }
 
