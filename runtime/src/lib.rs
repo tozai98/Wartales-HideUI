@@ -464,7 +464,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa unified viewer starting pitch (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa native humanoid framing and animal pitch (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -5066,6 +5066,7 @@ struct PreviewFreecam {
     // once per model instance rather than following its animation.
     focus: Option<[f64;3]>,
     focus_retry: u32,
+    humanoid: Option<bool>,
     pan: [f64;3],
     yaw: f64,
     pitch: f64,
@@ -5168,6 +5169,37 @@ fn begin_preview_page_keys(game:*mut VDynamic,active:bool)->Option<ScopedBattleP
     }
     scope
 }
+// UnitInfo.init selects the default portrait prefab using exactly
+// shownClass.get_isHumanoid (HLB7 #18911). Use the same classification
+// rather than assuming a particular angle means a human or animal.
+type PreviewHumanoidFn=unsafe extern "system" fn(*mut VDynamic)->u8;
+static PREVIEW_HUMANOID_FN:OnceLock<usize>=OnceLock::new();
+fn preview_is_humanoid(api:&HashLinkApi,window:*mut VDynamic)->Option<bool>{
+    let class=dyn_get_object(api,window,hash(api,"shownClass"),"shownClass")?;
+    if !type_inherits_named(unsafe{(*class).t},"st.unit.UnitClassData"){return None;}
+    let addr=if let Some(&v)=PREVIEW_HUMANOID_FN.get(){v}else{
+        let rt=find_runtime_context(api).ok()?;
+        let site=find_method_site_from_metadata(&rt,"st.unit.UnitClassData","get_isHumanoid")?;
+        let _=PREVIEW_HUMANOID_FN.set(site.start);
+        site.start
+    };
+    let get:PreviewHumanoidFn=unsafe{std::mem::transmute(addr)};
+    Some(unsafe{get(class)}!=0)
+}
+// Rotate a vector first in elevation about the native camera's
+// horizontal right axis, then in azimuth about world Z. Applying the
+// identical rigid rotation to camera AND target relative to a model
+// pivot preserves the authored framing when the offsets are zero.
+fn preview_orbit_vector(v:[f64;3],yaw:f64,pitch:f64,base_yaw:f64)->[f64;3]{
+    let (sb,cb)=base_yaw.sin_cos();
+    let (sp,cp)=pitch.sin_cos();
+    let forward=v[0]*cb+v[1]*sb;
+    let right=-v[0]*sb+v[1]*cb;
+    let forward2=forward*cp-v[2]*sp;
+    let z=forward*sp+v[2]*cp;
+    let (sy,cy)=(base_yaw+yaw).sin_cos();
+    [forward2*cy-right*sy,forward2*sy+right*cy,z]
+}
 fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64, page_masked:bool) -> Option<()> {
     let (view,_) = large_preview_parts(api,window)?;
     let (camera,pos,target,_) = scene_camera_vectors(api,view)?;
@@ -5191,6 +5223,12 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64, page
         state = PreviewFreecam { window:window as usize,view:view as usize,model:model as usize,
             unit:unit as usize,camera:camera as usize,..PreviewFreecam::default() };
         PREVIEW_FREECAM.with(|s| s.set(state));
+    }
+    if state.humanoid.is_none(){
+        state.humanoid=preview_is_humanoid(api,window);
+        if let Some(human)=state.humanoid{
+            log_line(&format!("F6/F7 portrait classification: humanoid={human}"));
+        }
     }
     // A window can be opened before its model and world-space bounds
     // are fully initialized. Retry every 30 frames until measured.
@@ -5231,11 +5269,11 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64, page
     }else{native_distance};
     let base_yaw = delta[1].atan2(delta[0]);
     let native_pitch = (delta[2]/native_distance).clamp(-1.0,1.0).asin();
-    // Common F6/F7 starting elevation: the original human portrait
-    // angle measured in the current Fardensa runtime (about 5.85 deg).
-    // Keep the native azimuth and model-centered radius. User tilt is
-    // relative to this common baseline, including after Num5 reset.
-    let base_pitch = 0.10217157441174808_f64;
+    // Keep each humanoid's authored starting pose and projection.
+    // Only confirmed non-humanoids use the common flatter elevation.
+    // Unknown classifications conservatively use the native framing.
+    let preserve_framing=state.humanoid!=Some(false);
+    let base_pitch=if preserve_framing{native_pitch}else{0.10217157441174808_f64};
     let normalize_pitch = (native_pitch-base_pitch).abs()>0.00001;
     let pole = std::f64::consts::FRAC_PI_2-0.001;
     if !key_held(VK_NUMPAD0) && !key_held(VK_NUMPAD5) && dt.is_finite() && dt>0.0 {
@@ -5272,13 +5310,30 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64, page
         let height_step=distance*state.log_zoom.exp()*0.13*dt.min(0.0333333333);
         state.pan[2]=(state.pan[2]+z*height_step).clamp(-limit,limit);
     }
-    if normalize_pitch || state.focus.is_some() || state.yaw!=0.0 || state.pitch!=0.0 || state.log_zoom!=0.0 || state.pan!=[0.0;3] {
-        let radius=distance*state.log_zoom.exp();
-        let (sy,cy)=(base_yaw+state.yaw).sin_cos();
-        let (sp,cp)=(base_pitch+state.pitch).clamp(-pole,pole).sin_cos();
-        let target_out=std::array::from_fn(|i| focus[i]+state.pan[i]);
-        let offset=[radius*cp*cy,radius*cp*sy,radius*sp];
-        let pos_out=std::array::from_fn(|i| target_out[i]+offset[i]);
+    let moved=state.yaw!=0.0 || state.pitch!=0.0 || state.log_zoom!=0.0 || state.pan!=[0.0;3];
+    if moved || (!preserve_framing && (normalize_pitch || state.focus.is_some())) {
+        let (pos_out,target_out)=if preserve_framing{
+            // Bounds can include long weapons and accessories. Do NOT
+            // replace the original target with their geometric center.
+            // Instead orbit the entire original view around that point,
+            // keeping its optical axis and lens shift at rest. Zoom
+            // scales both offsets so the pivot stays in the same place.
+            let turn=(native_pitch+state.pitch).clamp(-pole,pole)-native_pitch;
+            let zoom=state.log_zoom.exp();
+            let po=preview_orbit_vector(std::array::from_fn(|i|p[i]-focus[i]),state.yaw,turn,base_yaw);
+            let to=preview_orbit_vector(std::array::from_fn(|i|t[i]-focus[i]),state.yaw,turn,base_yaw);
+            (std::array::from_fn(|i|focus[i]+state.pan[i]+po[i]*zoom),
+             std::array::from_fn(|i|focus[i]+state.pan[i]+to[i]*zoom))
+        }else{
+            // Preserve the established animal view and controls.
+            let radius=distance*state.log_zoom.exp();
+            let (sy,cy)=(base_yaw+state.yaw).sin_cos();
+            let (sp,cp)=(base_pitch+state.pitch).clamp(-pole,pole).sin_cos();
+            let target_out=std::array::from_fn(|i| focus[i]+state.pan[i]);
+            let offset=[radius*cp*cy,radius*cp*sy,radius*sp];
+            let pos_out=std::array::from_fn(|i| target_out[i]+offset[i]);
+            (pos_out,target_out)
+        };
         if !pos_out.iter().chain(target_out.iter()).all(|v| v.is_finite()) { return None; }
         // Camera.update #29310 first copies follow.pos/target from
         // the portrait prefab. Suppress that copy before refreshing.
@@ -5573,7 +5628,7 @@ fn preview_scene_pose(view:*mut VDynamic)->Option<PreviewScenePoseScope>{
     let refresh=preview_camera_update_fn(api)?;
     let p=camp_read_vector(api,pos,keys);
     let t=camp_read_vector(api,target,keys);
-    let projection=if state.focus.is_some(){
+    let projection=if state.humanoid==Some(false) && state.focus.is_some(){
         preview_number(api,camera,"viewX").zip(preview_number(api,camera,"viewY")).map(|(x,y)|[x,y])
     }else{None};
     let follow=PreviewFollowGuard::begin(api,camera)?;
