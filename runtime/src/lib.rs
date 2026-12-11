@@ -464,7 +464,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa live character pivot fine height stable viewport (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa unified viewer starting pitch (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -5230,7 +5230,13 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64, page
         focus_depth.clamp(0.001,100000.0)
     }else{native_distance};
     let base_yaw = delta[1].atan2(delta[0]);
-    let base_pitch = (delta[2]/native_distance).clamp(-1.0,1.0).asin();
+    let native_pitch = (delta[2]/native_distance).clamp(-1.0,1.0).asin();
+    // Common F6/F7 starting elevation: the original human portrait
+    // angle measured in the current Fardensa runtime (about 5.85 deg).
+    // Keep the native azimuth and model-centered radius. User tilt is
+    // relative to this common baseline, including after Num5 reset.
+    let base_pitch = 0.10217157441174808_f64;
+    let normalize_pitch = (native_pitch-base_pitch).abs()>0.00001;
     let pole = std::f64::consts::FRAC_PI_2-0.001;
     if !key_held(VK_NUMPAD0) && !key_held(VK_NUMPAD5) && dt.is_finite() && dt>0.0 {
         let dt=dt.min(0.1);
@@ -5266,7 +5272,7 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64, page
         let height_step=distance*state.log_zoom.exp()*0.13*dt.min(0.0333333333);
         state.pan[2]=(state.pan[2]+z*height_step).clamp(-limit,limit);
     }
-    if state.focus.is_some() || state.yaw!=0.0 || state.pitch!=0.0 || state.log_zoom!=0.0 || state.pan!=[0.0;3] {
+    if normalize_pitch || state.focus.is_some() || state.yaw!=0.0 || state.pitch!=0.0 || state.log_zoom!=0.0 || state.pan!=[0.0;3] {
         let radius=distance*state.log_zoom.exp();
         let (sy,cy)=(base_yaw+state.yaw).sin_cos();
         let (sp,cp)=(base_pitch+state.pitch).clamp(-pole,pole).sin_cos();
