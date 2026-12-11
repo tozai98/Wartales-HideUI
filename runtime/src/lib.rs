@@ -461,7 +461,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa character preview test (F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa character preview background fix (F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -4568,8 +4568,17 @@ fn character_preview_visuals(api: &HashLinkApi, window: *mut VDynamic) -> Vec<Pr
         let parent = pair[1];
         let children = battle_visual_array(api,parent,"children");
         if !children.contains(&child) || children.len()>128 { return Vec::new(); }
+        // Heaps Flow creates its styled background as a separate
+        // h2d.ScaleGrid child. It is not a character overlay. Preserve
+        // the actual background object of each model-path container,
+        // including its border, rather than hiding every sibling.
+        let background = if type_inherits_named(unsafe { (*parent).t },"h2d.Flow") {
+            dyn_get_object(api,parent,hash(api,"background"),"background")
+                .filter(|p| type_inherits_named(unsafe { (*(*p)).t },"h2d.ScaleGrid"))
+        } else { None };
         for sibling in children {
-            if sibling == child || !type_inherits_named(unsafe { (*sibling).t },"h2d.Object") { continue; }
+            if sibling == child || Some(sibling) == background
+                || !type_inherits_named(unsafe { (*sibling).t },"h2d.Object") { continue; }
             if preview_parent(api,sibling) != Some(parent) { continue; }
             let id = PreviewVisual { window: window as usize, object: sibling as usize };
             if !out.contains(&id) { out.push(id); }
