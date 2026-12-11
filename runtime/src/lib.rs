@@ -47,8 +47,8 @@ const PREVIEW_HOTKEY_ID: i32 = 0x5756;
 const VK_F7: u32 = 0x76;
 const VK_F6: u32 = 0x75;
 const LARGE_PREVIEW_HOTKEY_ID: i32 = 0x5757;
-static LARGE_PREVIEW_PENDING: AtomicBool = AtomicBool::new(false);
-static PREVIEW_TOGGLE_PENDING: AtomicBool = AtomicBool::new(false);
+// 0 = no request, 1 = portrait (F6), 2 = wide (F7).
+static LARGE_PREVIEW_PENDING: AtomicUsize = AtomicUsize::new(0);
 const VK_F8: u32 = 0x77;
 const MOD_NOREPEAT_FLAGS: u32 = 0x4000;
 const HOTKEY_DEBOUNCE_MS: isize = 250;
@@ -464,7 +464,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa portrait background and tilt test (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa portrait and wide character viewer (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -491,11 +491,11 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
     let preview_hotkey_ok = hotkey.virtual_key != VK_F7 && RegisterHotKey(
         null_mut(), PREVIEW_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_F7,
     ) != 0;
-    log_line(if preview_hotkey_ok { "registered F7 character preview toggle" } else { "could not register F7 character preview toggle" });
+    log_line(if preview_hotkey_ok { "registered F7 wide character viewer" } else { "could not register F7 wide character viewer" });
     let large_preview_hotkey_ok = hotkey.virtual_key != VK_F6 && RegisterHotKey(
         null_mut(), LARGE_PREVIEW_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_F6,
     ) != 0;
-    log_line(if large_preview_hotkey_ok { "registered F6 large character viewer" } else { "could not register F6 large character viewer" });
+    log_line(if large_preview_hotkey_ok { "registered F6 portrait character viewer" } else { "could not register F6 portrait character viewer" });
     match resolve_hashlink() {
         Ok(api) => {
             let _ = hashes(api);
@@ -506,7 +506,9 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
 
     let mut msg: MSG = zeroed();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-        if msg.message == WM_HOTKEY && msg.wParam == LARGE_PREVIEW_HOTKEY_ID as usize {
+        if msg.message == WM_HOTKEY && (msg.wParam == LARGE_PREVIEW_HOTKEY_ID as usize
+            || msg.wParam == PREVIEW_HOTKEY_ID as usize) {
+            let mode=if msg.wParam == PREVIEW_HOTKEY_ID as usize {2usize}else{1usize};
             // Share the existing Bitmap.draw hook with the map fog filter.
             // Installing it does not activate F8 or change map exploration.
             match resolve_hashlink().and_then(|api| {
@@ -518,21 +520,10 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
             }) {
                 Ok(_) => {
                     DETOUR_INSTALLED.store(true, Ordering::Release);
-                    LARGE_PREVIEW_PENDING.store(true, Ordering::Release);
-                    log_line("F6: large character viewer toggle requested");
+                    LARGE_PREVIEW_PENDING.store(mode, Ordering::Release);
+                    log_line(&format!("F{}: character viewer toggle requested",mode+5));
                 }
                 Err(err) => log_line(&format!("F6 viewer unavailable: {err}")),
-            }
-            continue;
-        }
-        if msg.message == WM_HOTKEY && msg.wParam == PREVIEW_HOTKEY_ID as usize {
-            match resolve_hashlink().and_then(ensure_game_update_detour) {
-                Ok(_) => {
-                    DETOUR_INSTALLED.store(true, Ordering::Release);
-                    PREVIEW_TOGGLE_PENDING.store(true, Ordering::Release);
-                    log_line("F7: character preview toggle requested");
-                }
-                Err(err) => log_line(&format!("F7 character preview toggle unavailable: {err}")),
             }
             continue;
         }
@@ -4537,7 +4528,6 @@ struct PreviewVisual {
     object: usize,
 }
 thread_local! {
-    static PREVIEW_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static PREVIEW_HIDDEN: std::cell::RefCell<Vec<PreviewVisual>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -4645,28 +4635,17 @@ fn restore_character_preview(game: *mut VDynamic) {
     }
 }
 fn update_character_preview(game: *mut VDynamic) {
-    let requested = PREVIEW_TOGGLE_PENDING.swap(false,Ordering::AcqRel);
-    if !requested && !PREVIEW_ACTIVE.with(|s| s.get()) && !large_preview_visible() { return; }
+    // There is no longer a standalone overlay toggle in the normal
+    // overview. Hide icons only inside the active F6/F7 viewer.
+    if !large_preview_visible() { return; }
+    let Some(layout)=LARGE_PREVIEW_LAYOUT.with(|s|s.get()) else {return;};
     let Ok(api) = resolve_hashlink() else { return; };
-    let windows = preview_windows(api,game);
-    if windows.is_empty() {
-        PREVIEW_ACTIVE.with(|s| s.set(false));
-        if requested { log_line("F7: no open UnitInfo window; ignored"); }
-        return;
-    }
-    if requested {
-        let enabled = PREVIEW_ACTIVE.with(|s| { let n = !s.get(); s.set(n); n });
-        log_line(&format!("F7: character preview hidden={enabled}"));
-    }
-    if !PREVIEW_ACTIVE.with(|s| s.get()) && !large_preview_visible() { return; }
     let mut hidden = Vec::new();
-    for window in windows {
+    for window in preview_windows(api,game) {
+        if window as usize!=layout.window {continue;}
         for id in character_preview_visuals(api,window) {
             if preview_set_visible(api,id.object as *mut VDynamic,false) { hidden.push(id); }
         }
-    }
-    if requested {
-        log_line(&format!("F7: hid {} character-column overlay branches",hidden.len()));
     }
     PREVIEW_HIDDEN.with(|s| *s.borrow_mut() = hidden);
 }
@@ -4696,7 +4675,8 @@ struct LargePreviewDraw {
     rect: [f64;4],
 }
 thread_local! {
-    static LARGE_PREVIEW_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    // 0 normal, 1 portrait, 2 wide.
+    static LARGE_PREVIEW_MODE: Cell<usize> = const { Cell::new(0) };
     static LARGE_PREVIEW_LAYOUT: Cell<Option<LargePreviewLayout>> = const { Cell::new(None) };
     static LARGE_PREVIEW_TEXTURE: Cell<Option<LargePreviewTexture>> = const { Cell::new(None) };
     static LARGE_PREVIEW_DRAW: Cell<Option<LargePreviewDraw>> = const { Cell::new(None) };
@@ -4710,7 +4690,7 @@ thread_local! {
 }
 static PREVIEW_RESIZE_FN: OnceLock<usize> = OnceLock::new();
 fn large_preview_visible() -> bool {
-    LARGE_PREVIEW_ACTIVE.with(|v| v.get()) && LARGE_PREVIEW_LAYOUT.with(|v| v.get().is_some())
+    LARGE_PREVIEW_MODE.with(|v| v.get()!=0) && LARGE_PREVIEW_LAYOUT.with(|v| v.get().is_some())
 }
 fn preview_number(api: &HashLinkApi, obj: *mut VDynamic, name: &str) -> Option<f64> {
     let key = hash(api,name);
@@ -4938,12 +4918,17 @@ fn apply_large_preview(api: &'static HashLinkApi, window: *mut VDynamic) -> Opti
     if preview_number(api,parent,"matB")?.abs()>0.0001 || preview_number(api,parent,"matC")?.abs()>0.0001 { return None; }
     let original=preview_transform(api,root)?;
     if [sw,sh,rw,rh,pa,pd,original[2],original[3]].iter().any(|&v| v<=0.0001) { return None; }
-    // Preserve the original portrait-column aspect ratio. Fit to
-    // available screen height/width with a single proportional factor.
-    let factor=(0.94*sw/(rw*pa*original[2]))
-        .min(0.94*sh/(rh*pd*original[3]));
-    let sx=original[2]*factor;
-    let sy=original[3]*factor;
+    // F6 retains the portrait proportions confirmed in build #44.
+    // F7 uses the wider rectangle of build #43, with the same
+    // aspect-matched native render texture and dark background.
+    let mode=LARGE_PREVIEW_MODE.with(|s|s.get());
+    let (sx,sy)=if mode==2 {
+        (0.90*sw/(rw*pa),0.90*sh/(rh*pd))
+    }else{
+        let factor=(0.94*sw/(rw*pa*original[2]))
+            .min(0.94*sh/(rh*pd*original[3]));
+        (original[2]*factor,original[3]*factor)
+    };
     if !(0.1..=8.0).contains(&sx) || !(0.1..=8.0).contains(&sy) { return None; }
     let written=[(sw*0.5-px)/pa-rw*sx*0.5,(sh*0.5-py)/pd-rh*sy*0.5,sx,sy];
     if !written.iter().all(|v| v.is_finite()) { return None; }
@@ -5011,20 +4996,26 @@ fn apply_large_preview(api: &'static HashLinkApi, window: *mut VDynamic) -> Opti
     Some(())
 }
 fn update_large_preview(game: *mut VDynamic) {
-    let requested=LARGE_PREVIEW_PENDING.swap(false,Ordering::AcqRel);
-    if !requested && !LARGE_PREVIEW_ACTIVE.with(|s|s.get()) { return; }
+    let requested=LARGE_PREVIEW_PENDING.swap(0,Ordering::AcqRel);
+    if requested==0 && LARGE_PREVIEW_MODE.with(|s|s.get())==0 { return; }
     let Ok(api)=resolve_hashlink() else { return; };
     let windows=preview_windows(api,game);
-    if requested {
+    if requested!=0 {
         LARGE_PREVIEW_FAILED.with(|s|s.set(false));
         LARGE_PREVIEW_DRAW_LOGGED.with(|s|s.set(false));
         PREVIEW_PITCH_LAST.with(|s|s.set(0));
         PREVIEW_CAMERA_FAILED.with(|s|s.set(false));
-        let enabled=LARGE_PREVIEW_ACTIVE.with(|s|{let v=!s.get()&&!windows.is_empty();s.set(v);v});
-        log_line(&format!("F6: large character viewer={enabled}"));
+        let mode=LARGE_PREVIEW_MODE.with(|s|{
+            let v=if s.get()==requested || windows.is_empty(){0}else{requested};
+            s.set(v);
+            v
+        });
+        // A direct F6/F7 size switch keeps the current freecam pose and
+        // zoom. The existing texture will resize to the new rectangle.
+        log_line(&format!("F{}: character viewer mode={mode}",requested+5));
     }
-    if windows.is_empty() || !LARGE_PREVIEW_ACTIVE.with(|s|s.get()) {
-        LARGE_PREVIEW_ACTIVE.with(|s|s.set(false));
+    if windows.is_empty() || LARGE_PREVIEW_MODE.with(|s|s.get())==0 {
+        LARGE_PREVIEW_MODE.with(|s|s.set(0));
         finish_large_preview(api,&windows);
         return;
     }
