@@ -464,7 +464,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa native humanoid framing and animal pitch (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa fine viewer lateral movement (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -5303,8 +5303,11 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64, page
         let norm=(x*x+y*y+z*z).sqrt().max(1.0);
         let step=distance*state.log_zoom.exp()*rate*dt/norm;
         let limit=(distance*10.0).clamp(0.01,100000.0);
-        state.pan[0]=(state.pan[0]+(-x*sy-y*cy)*step).clamp(-limit,limit);
-        state.pan[1]=(state.pan[1]+(x*cy-y*sy)*step).clamp(-limit,limit);
+        // Fine lateral movement for the character viewer only.
+        // Match the height control's rate and slow-frame step cap.
+        let lateral_step=distance*state.log_zoom.exp()*0.13*dt.min(0.0333333333)/norm;
+        state.pan[0]=(state.pan[0]-x*sy*lateral_step-y*cy*step).clamp(-limit,limit);
+        state.pan[1]=(state.pan[1]+x*cy*lateral_step-y*sy*step).clamp(-limit,limit);
         // Fine independent height control, scaled to one fifth of
         // horizontal movement. Limit each height step during slow frames.
         let height_step=distance*state.log_zoom.exp()*0.13*dt.min(0.0333333333);
