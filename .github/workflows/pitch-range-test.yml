@@ -1,7 +1,7 @@
-name: Photo Mode character preview test
+name: Photo Mode large character viewer test
 on:
   push:
-    branches: [character-preview-test]
+    branches: [character-viewer-test]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,6 +14,6 @@ jobs:
       - run: cargo +stable build --release --locked -p wartales-hideui-proxy-dinput8
       - uses: actions/upload-artifact@v4
         with:
-          name: Wartales-Photo-Mode-Character-Preview-Test
+          name: Wartales-Photo-Mode-Character-Viewer-Test
           path: target/release/dinput8.dll
           if-no-files-found: error
