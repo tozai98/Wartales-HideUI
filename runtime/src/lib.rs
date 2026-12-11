@@ -464,7 +464,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa large character viewer freecam test (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa viewer viewport fix (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -4675,8 +4675,9 @@ struct LargePreviewTexture {
     window: usize,
     view: usize,
     display: usize,
-    original: [f64;2],
-    written: [f64;2],
+    original: [f64;4],
+    written: [f64;4],
+    native_size: [i32;2],
 }
 thread_local! {
     static LARGE_PREVIEW_ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -4721,17 +4722,43 @@ fn preview_transform(api: &HashLinkApi, obj: *mut VDynamic) -> Option<[f64;4]> {
     Some([preview_number(api,obj,"x")?,preview_number(api,obj,"y")?,
           preview_number(api,obj,"scaleX")?,preview_number(api,obj,"scaleY")?])
 }
-fn preview_write_transform(api: &HashLinkApi, obj: *mut VDynamic, v: [f64;4]) {
-    for (name,value) in ["x","y","scaleX","scaleY"].into_iter().zip(v) {
-        write_number_field(api,obj,hash(api,name),value);
+type PreviewFloatSetter = unsafe extern "system" fn(*mut VDynamic,f64)->f64;
+static PREVIEW_TRANSFORM_SETTERS: OnceLock<[usize;4]> = OnceLock::new();
+fn preview_transform_setters(api: &HashLinkApi) -> Option<[usize;4]> {
+    if let Some(&v)=PREVIEW_TRANSFORM_SETTERS.get() { return Some(v); }
+    let rt=find_runtime_context(api).ok()?;
+    let mut out=[0usize;4];
+    for (i,name) in ["set_x","set_y","set_scaleX","set_scaleY"].into_iter().enumerate() {
+        out[i]=find_method_site_from_metadata(&rt,"h2d.Object",name)?.start;
     }
-    preview_mark_transform(api,obj);
+    let _=PREVIEW_TRANSFORM_SETTERS.set(out);
+    Some(out)
+}
+fn preview_write_transform(api: &HashLinkApi, obj: *mut VDynamic, v: [f64;4]) {
+    if let Some(setters)=preview_transform_setters(api) {
+        for (addr,value) in setters.into_iter().zip(v) {
+            let set: PreviewFloatSetter=unsafe { std::mem::transmute(addr) };
+            unsafe { set(obj,value); }
+        }
+    } else {
+        for (name,value) in ["x","y","scaleX","scaleY"].into_iter().zip(v) {
+            write_number_field(api,obj,hash(api,name),value);
+        }
+        preview_mark_transform(api,obj);
+    }
 }
 fn preview_write_scale(api: &HashLinkApi, obj: *mut VDynamic, v: [f64;2]) {
-    for (name,value) in ["scaleX","scaleY"].into_iter().zip(v) {
-        write_number_field(api,obj,hash(api,name),value);
+    if let Some(setters)=preview_transform_setters(api) {
+        for (addr,value) in setters[2..].iter().copied().zip(v) {
+            let set: PreviewFloatSetter=unsafe { std::mem::transmute(addr) };
+            unsafe { set(obj,value); }
+        }
+    } else {
+        for (name,value) in ["scaleX","scaleY"].into_iter().zip(v) {
+            write_number_field(api,obj,hash(api,name),value);
+        }
+        preview_mark_transform(api,obj);
     }
-    preview_mark_transform(api,obj);
 }
 fn preview_matches<const N: usize>(a: [f64;N], b: [f64;N]) -> bool {
     a.into_iter().zip(b).all(|(a,b)| (a-b).abs()<0.00001)
@@ -4855,7 +4882,7 @@ fn finish_large_preview(api: &'static HashLinkApi, windows: &[*mut VDynamic]) {
         if let Some((_,inner))=preview_inner_size(api,view) {
             let _=resize_preview_texture(api,view,inner);
         }
-        preview_write_scale(api,display,old.original);
+        preview_write_transform(api,display,old.original);
     }
 }
 fn apply_large_preview(api: &'static HashLinkApi, window: *mut VDynamic) -> Option<()> {
@@ -4878,9 +4905,12 @@ fn apply_large_preview(api: &'static HashLinkApi, window: *mut VDynamic) -> Opti
     if preview_number(api,parent,"matB")?.abs()>0.0001 || preview_number(api,parent,"matC")?.abs()>0.0001 { return None; }
     let original=preview_transform(api,root)?;
     if [sw,sh,rw,rh,pa,pd,original[2],original[3]].iter().any(|&v| v<=0.0001) { return None; }
-    let factor=(0.94*sw/(rw*pa*original[2])).min(0.94*sh/(rh*pd*original[3])).clamp(0.1,4.0);
-    let sx=original[2]*factor;
-    let sy=original[3]*factor;
+    // Use a wider actual viewport instead of fitting the original
+    // narrow portrait column by height alone. The visible rectangle
+    // occupies up to 90% of the screen width and 90% of its height.
+    let sx=0.90*sw/(rw*pa);
+    let sy=0.90*sh/(rh*pd);
+    if !(0.1..=8.0).contains(&sx) || !(0.1..=8.0).contains(&sy) { return None; }
     let written=[(sw*0.5-px)/pa-rw*sx*0.5,(sh*0.5-py)/pd-rh*sy*0.5,sx,sy];
     if !written.iter().all(|v| v.is_finite()) { return None; }
     let (_,inner)=preview_inner_size(api,view)?;
@@ -4888,22 +4918,39 @@ fn apply_large_preview(api: &'static HashLinkApi, window: *mut VDynamic) -> Opti
     if !type_inherits_named(unsafe { (*display).t },"h2d.Bitmap") { return None; }
     let disp_transform=preview_transform(api,display)?;
     let old_texture=LARGE_PREVIEW_TEXTURE.with(|s| s.get());
-    let current=[disp_transform[2],disp_transform[3]];
-    let base=old_texture.filter(|s| s.window==window as usize && s.view==view as usize
-        && s.display==display as usize && preview_matches(current,s.written)).map_or(current,|s| s.original);
-    if base.iter().any(|&v| v<=0.0001) { return None; }
-    // Supersample even when the window already occupies most of the
-    // display. Uniform sizing keeps the original camera framing.
-    let render_factor=factor.max(1.5).min(4096.0/inner[0] as f64).min(4096.0/inner[1] as f64);
-    let desired=[(inner[0] as f64*render_factor).round() as i32,
-                 (inner[1] as f64*render_factor).round() as i32];
+    let previous=old_texture.filter(|s| s.window==window as usize && s.view==view as usize
+        && s.display==display as usize);
+    let base=previous.map_or(disp_transform,|s| s.original);
+    if base[2]<=0.0001 || base[3]<=0.0001 { return None; }
+    // The resized render target must have the aspect of the *displayed*
+    // rectangle, not of the original narrow character card. Use an
+    // equal pixel-density multiplier on both axes to preserve geometry.
+    let visible_w=rw*sx*pa;
+    let visible_h=rh*sy*pd;
+    let density=1.5f64.min(4096.0/visible_w).min(4096.0/visible_h);
+    let desired=[(visible_w*density).round() as i32,(visible_h*density).round() as i32];
     let actual=resize_preview_texture(api,view,desired)?;
     if actual.iter().any(|&v| !(32..=4096).contains(&v)) { return None; }
-    let display_scale=[base[0]*inner[0] as f64/actual[0] as f64,
-                       base[1]*inner[1] as f64/actual[1] as f64];
-    preview_write_scale(api,display,display_scale);
+    // Fill the portrait with the new texture. Center relative to the
+    // model column, compensating for all inherited transforms. Do not
+    // keep the original (smaller) bitmap rectangle or its old position.
+    let mut local=view;
+    let mut offset=[0.0,0.0];
+    let mut inherited=[1.0,1.0];
+    for _ in 0..4 {
+        let v=preview_transform(api,local)?;
+        offset=[v[0]+offset[0]*v[2],v[1]+offset[1]*v[3]];
+        inherited=[inherited[0]*v[2],inherited[1]*v[3]];
+        local=preview_parent(api,local)?;
+    }
+    if local!=root || inherited.iter().any(|&v| v<=0.0001 || !v.is_finite()) { return None; }
+    let display_out=[-offset[0]/inherited[0],-offset[1]/inherited[1],
+        rw/(actual[0] as f64*inherited[0]),rh/(actual[1] as f64*inherited[1])];
+    if !display_out.iter().all(|v| v.is_finite()) { return None; }
+    preview_write_transform(api,display,display_out);
     LARGE_PREVIEW_TEXTURE.with(|s| s.set(Some(LargePreviewTexture{
-        window:window as usize,view:view as usize,display:display as usize,original:base,written:display_scale,
+        window:window as usize,view:view as usize,display:display as usize,
+        original:base,written:display_out,native_size:inner,
     })));
     preview_write_transform(api,root,written);
     LARGE_PREVIEW_LAYOUT.with(|s| s.set(Some(LargePreviewLayout{window:window as usize,root:root as usize,original,written})));
@@ -4913,7 +4960,7 @@ fn apply_large_preview(api: &'static HashLinkApi, window: *mut VDynamic) -> Opti
     }
     LARGE_PREVIEW_HIDDEN.with(|s| *s.borrow_mut()=hidden);
     if old_texture.is_none() {
-        log_line(&format!("F6 viewer: logical screen={sw}x{sh}, column scale={factor}, native texture={actual:?} (was {inner:?})"));
+        log_line(&format!("F6 viewer: logical screen={sw}x{sh}, viewport={visible_w}x{visible_h}, native texture={actual:?} (was {inner:?}), bitmap={display_out:?}, column={written:?}"));
     }
     Some(())
 }
