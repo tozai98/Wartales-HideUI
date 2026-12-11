@@ -464,7 +464,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa matching portrait and wide zoom (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa model-centered viewer and Page keys (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -637,6 +637,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         return;
     }
 
+    let preview_was_active=large_preview_visible();
     restore_preview_freecam(game);
     restore_large_preview_layout(game);
     restore_character_preview(game);
@@ -672,9 +673,12 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
             }
             Err(err) => log_line(&format!("toggle skipped: {err}")),
         }
+        let preview_input=begin_preview_page_keys(game,preview_was_active);
         original(game, dt);
+        let preview_page_masked=preview_input.is_some();
+        drop(preview_input);
         update_large_preview(game);
-        update_preview_freecam(game, dt);
+        update_preview_freecam(game, dt, preview_page_masked);
         update_character_preview(game);
         match restore_tavern_hidden_state(game) {
             Ok(changed) if changed > 0 => log_line(&format!("restored {changed} Tavern target(s)")),
@@ -702,11 +706,14 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         if key_held(VK_NUMPAD5) { reset_fief_camera(game); reset_camp_camera(game); }
         apply_held_camera_travel(game);
     }
+    let preview_input=begin_preview_page_keys(game,preview_was_active);
     let battle_scope = BattleInputScope::enter(game, desired_hidden && was_hidden);
     original(game, dt);
     drop(battle_scope);
+    let preview_page_masked=preview_input.is_some();
+    drop(preview_input);
     update_large_preview(game);
-        update_preview_freecam(game, dt);
+    update_preview_freecam(game, dt, preview_page_masked);
     update_character_preview(game);
 
     let keep_hidden = hidden_active();
@@ -5046,6 +5053,9 @@ struct PreviewFreecam {
     model: usize,
     unit: usize,
     camera: usize,
+    // Stable world-space center of the actual rendered model, captured
+    // once per model instance rather than following its animation.
+    focus: Option<[f64;3]>,
     pan: [f64;3],
     yaw: f64,
     pitch: f64,
@@ -5093,34 +5103,107 @@ fn restore_preview_freecam(game: *mut VDynamic) {
         if changed { unsafe { refresh(camera); } }
     }
 }
-fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64) -> Option<()> {
+// The uploaded HLB7 metadata confirms:
+// h3d.scene.Object.getBounds #5881 (Object, Bounds, Object) -> Bounds.
+// Bounds are in world coordinates when relativeTo is null.
+type PreviewBoundsFn=unsafe extern "system" fn(*mut VDynamic,*mut VDynamic,*mut VDynamic)->*mut VDynamic;
+static PREVIEW_BOUNDS_FN: OnceLock<usize>=OnceLock::new();
+fn preview_model_focus(api:&HashLinkApi, view:*mut VDynamic, model:*mut VDynamic) -> Option<([f64;3],f64)> {
+    if model.is_null() || !type_inherits_named(unsafe{(*model).t},"h3d.scene.Object"){return None;}
+    let scene=dyn_get_object(api,view,hash(api,"s3d"),"s3d")?;
+    if !type_inherits_named(unsafe{(*scene).t},"h3d.scene.Scene") || model==scene{return None;}
+    // Never measure a world model or another scene.
+    let mut node=model;
+    let mut in_scene=false;
+    for _ in 0..32{
+        if node==scene{in_scene=true;break;}
+        node=dyn_get_object(api,node,hash(api,"parent"),"parent")?;
+        if !type_inherits_named(unsafe{(*node).t},"h3d.scene.Object"){return None;}
+    }
+    if !in_scene{return None;}
+    let addr=if let Some(&v)=PREVIEW_BOUNDS_FN.get(){v}else{
+        let rt=find_runtime_context(api).ok()?;
+        let site=find_method_site_from_metadata(&rt,"h3d.scene.Object","getBounds")?;
+        let _=PREVIEW_BOUNDS_FN.set(site.start);
+        site.start
+    };
+    let get:PreviewBoundsFn=unsafe{std::mem::transmute(addr)};
+    let bounds=unsafe{get(model,null_mut(),null_mut())};
+    if bounds.is_null()||!type_inherits_named(unsafe{(*bounds).t},"h3d.col.Bounds"){return None;}
+    let lo=[preview_number(api,bounds,"xMin")?,preview_number(api,bounds,"yMin")?,preview_number(api,bounds,"zMin")?];
+    let hi=[preview_number(api,bounds,"xMax")?,preview_number(api,bounds,"yMax")?,preview_number(api,bounds,"zMax")?];
+    if (0..3).any(|i|hi[i]<lo[i]){return None;}
+    let size=(0..3).map(|i|(hi[i]-lo[i]).powi(2)).sum::<f64>().sqrt();
+    if !size.is_finite()||!(0.001..=100000.0).contains(&size){return None;}
+    let center=std::array::from_fn(|i|lo[i]+(hi[i]-lo[i])*0.5);
+    if !center.iter().all(|v|v.is_finite()){return None;}
+    Some((center,size))
+}
+// Reuse the already-tested battle key buffer guard. Only mask the
+// vanilla Page keys during Game.update while a live viewer is active.
+// The OS held-key sampling used by the viewer still sees both keys.
+static PREVIEW_PAGE_MASK_LOGGED:AtomicBool=AtomicBool::new(false);
+static PREVIEW_PAGE_MASK_FAILED:AtomicBool=AtomicBool::new(false);
+fn begin_preview_page_keys(game:*mut VDynamic,active:bool)->Option<ScopedBattlePageKeys>{
+    if !active{return None;}
+    let api=resolve_hashlink().ok()?;
+    if !preview_windows(api,game).into_iter().any(|w|large_preview_parts(api,w).is_some()){return None;}
+    let scope=ScopedBattlePageKeys::begin(api);
+    if scope.is_some(){
+        if !PREVIEW_PAGE_MASK_LOGGED.swap(true,Ordering::Relaxed){
+            log_line("F6/F7: scoped Page keys reserved for preview camera height");
+        }
+    }else if !PREVIEW_PAGE_MASK_FAILED.swap(true,Ordering::Relaxed){
+        log_line("F6/F7: Page key mask unavailable; leaving vanilla selection enabled");
+    }
+    scope
+}
+fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64, page_masked:bool) -> Option<()> {
     let (view,_) = large_preview_parts(api,window)?;
     let (camera,pos,target,_) = scene_camera_vectors(api,view)?;
     let refresh = preview_camera_update_fn(api)?;
     // Some civil portraits do not expose a model object on UnitInfo.
     // The live camera and unit identity suffice to scope the controls.
     let model = dyn_get_object(api,window,hash(api,"model"),"model").unwrap_or(null_mut());
-    let unit = dyn_get_object(api,window,hash(api,"unit"),"unit").unwrap_or(null_mut());
+    // UnitInfo.view is the actual entity field in the current HLB7 build.
+    let unit = dyn_get_object(api,window,hash(api,"view"),"view").unwrap_or(null_mut());
     let keys = camp_vector_keys(api,pos,target)?;
     let p = camp_read_vector(api,pos,keys);
     let t = camp_read_vector(api,target,keys);
     if !p.iter().chain(t.iter()).all(|v| v.is_finite()) { return None; }
     let delta = std::array::from_fn::<_,3,_>(|i| p[i]-t[i]);
-    let distance = delta.iter().map(|v| v*v).sum::<f64>().sqrt();
-    if !distance.is_finite() || !(0.001..=100000.0).contains(&distance) { return None; }
+    let native_distance = delta.iter().map(|v| v*v).sum::<f64>().sqrt();
+    if !native_distance.is_finite() || !(0.001..=100000.0).contains(&native_distance) { return None; }
     let mut state = PREVIEW_FREECAM.with(|s| s.get());
     if state.window != window as usize || state.view != view as usize
         || state.model != model as usize || state.unit != unit as usize
         || state.camera != camera as usize || key_held(VK_NUMPAD5) {
         state = PreviewFreecam { window:window as usize,view:view as usize,model:model as usize,
             unit:unit as usize,camera:camera as usize,..PreviewFreecam::default() };
+        if let Some((center,size))=preview_model_focus(api,view,model){
+            let depth=(0..3).map(|i|(p[i]-center[i])*delta[i]/native_distance).sum::<f64>();
+            // Reject invalid/outlying bounds instead of flying the camera
+            // across the scene. The native camera remains the fallback.
+            if depth.is_finite()&&depth>0.001&&depth<100000.0
+                && size<native_distance*20.0 {
+                state.focus=Some(center);
+                log_line(&format!("F6/F7 pivot: model center={center:?} size={size} native target={t:?} depth={depth}"));
+            }
+        }
         PREVIEW_FREECAM.with(|s| s.set(state));
-        if key_held(VK_NUMPAD5) { return Some(()); }
     }
+    let focus=state.focus.unwrap_or(t);
+    // Keep the original viewing direction, but measure orbit radius at
+    // the model's depth along that direction, not at a distant prefab
+    // target. Translate the viewing axis through the model center.
+    let focus_depth=(0..3).map(|i|(p[i]-focus[i])*delta[i]/native_distance).sum::<f64>();
+    let distance=if state.focus.is_some() && focus_depth.is_finite() && focus_depth>0.001 {
+        focus_depth.clamp(0.001,100000.0)
+    }else{native_distance};
     let base_yaw = delta[1].atan2(delta[0]);
-    let base_pitch = (delta[2]/distance).clamp(-1.0,1.0).asin();
+    let base_pitch = (delta[2]/native_distance).clamp(-1.0,1.0).asin();
     let pole = std::f64::consts::FRAC_PI_2-0.001;
-    if !key_held(VK_NUMPAD0) && dt.is_finite() && dt>0.0 {
+    if !key_held(VK_NUMPAD0) && !key_held(VK_NUMPAD5) && dt.is_finite() && dt>0.0 {
         let dt=dt.min(0.1);
         // Inspection speed is scaled for a small portrait scene.
         let rate=0.65;
@@ -5140,7 +5223,7 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64) -> O
             .clamp(-2.302585092994046,1.6094379124341003);
         let x=held_axis(VK_NUMPAD6,VK_NUMPAD4);
         let y=held_axis(VK_NUMPAD8,VK_NUMPAD2);
-        let z=held_axis(VK_PAGE_UP,VK_PAGE_DOWN);
+        let z=if page_masked{held_axis(VK_PAGE_UP,VK_PAGE_DOWN)}else{0.0};
         let (sy,cy)=(base_yaw+state.yaw).sin_cos();
         // Z-up, viewing toward the pivot: right=(-sin,cos,0);
         // forward=(-cos,-sin,0). Keep PageUp/Down independent.
@@ -5151,11 +5234,11 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64) -> O
         state.pan[1]=(state.pan[1]+(x*cy-y*sy)*step).clamp(-limit,limit);
         state.pan[2]=(state.pan[2]+z*step).clamp(-limit,limit);
     }
-    if state.yaw!=0.0 || state.pitch!=0.0 || state.log_zoom!=0.0 || state.pan!=[0.0;3] {
+    if state.focus.is_some() || state.yaw!=0.0 || state.pitch!=0.0 || state.log_zoom!=0.0 || state.pan!=[0.0;3] {
         let radius=distance*state.log_zoom.exp();
         let (sy,cy)=(base_yaw+state.yaw).sin_cos();
         let (sp,cp)=(base_pitch+state.pitch).clamp(-pole,pole).sin_cos();
-        let target_out=std::array::from_fn(|i| t[i]+state.pan[i]);
+        let target_out=std::array::from_fn(|i| focus[i]+state.pan[i]);
         let offset=[radius*cp*cy,radius*cp*sy,radius*sp];
         let pos_out=std::array::from_fn(|i| target_out[i]+offset[i]);
         if !pos_out.iter().chain(target_out.iter()).all(|v| v.is_finite()) { return None; }
@@ -5170,7 +5253,7 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64) -> O
     PREVIEW_FREECAM.with(|s| s.set(state));
     Some(())
 }
-fn update_preview_freecam(game: *mut VDynamic, dt: f64) {
+fn update_preview_freecam(game: *mut VDynamic, dt: f64, page_masked:bool) {
     if !large_preview_visible() {
         PREVIEW_FREECAM.with(|s| s.set(PreviewFreecam::default()));
         return;
@@ -5179,7 +5262,7 @@ fn update_preview_freecam(game: *mut VDynamic, dt: f64) {
     let Some(layout)=LARGE_PREVIEW_LAYOUT.with(|s| s.get()) else { return; };
     for window in preview_windows(api,game) {
         if window as usize==layout.window {
-            if apply_preview_freecam(api,window,dt).is_none() {
+            if apply_preview_freecam(api,window,dt,page_masked).is_none() {
                 if !PREVIEW_CAMERA_FAILED.with(|s|s.replace(true)) {
                     log_line("F6 freecam: camera or vector fields unavailable");
                 }
