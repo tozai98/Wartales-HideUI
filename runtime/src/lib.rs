@@ -464,7 +464,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa fine character viewer tilt (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa matching portrait and wide zoom (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -4918,16 +4918,18 @@ fn apply_large_preview(api: &'static HashLinkApi, window: *mut VDynamic) -> Opti
     if preview_number(api,parent,"matB")?.abs()>0.0001 || preview_number(api,parent,"matC")?.abs()>0.0001 { return None; }
     let original=preview_transform(api,root)?;
     if [sw,sh,rw,rh,pa,pd,original[2],original[3]].iter().any(|&v| v<=0.0001) { return None; }
-    // F6 retains the portrait proportions confirmed in build #44.
-    // F7 uses the wider rectangle of build #43, with the same
-    // aspect-matched native render texture and dark background.
+    // Both viewers share the portrait's exact vertical extent.
+    // The wide viewer only adds horizontal viewing area, so switching
+    // modes does not change vertical pixel magnification or zoom state.
     let mode=LARGE_PREVIEW_MODE.with(|s|s.get());
-    let (sx,sy)=if mode==2 {
-        (0.90*sw/(rw*pa),0.90*sh/(rh*pd))
+    let factor=(0.94*sw/(rw*pa*original[2]))
+        .min(0.94*sh/(rh*pd*original[3]));
+    let portrait_sx=original[2]*factor;
+    let sy=original[3]*factor;
+    let sx=if mode==2 {
+        (0.94*sw/(rw*pa)).max(portrait_sx).min(8.0)
     }else{
-        let factor=(0.94*sw/(rw*pa*original[2]))
-            .min(0.94*sh/(rh*pd*original[3]));
-        (original[2]*factor,original[3]*factor)
+        portrait_sx
     };
     if !(0.1..=8.0).contains(&sx) || !(0.1..=8.0).contains(&sy) { return None; }
     let written=[(sw*0.5-px)/pa-rw*sx*0.5,(sh*0.5-py)/pd-rh*sy*0.5,sx,sy];
