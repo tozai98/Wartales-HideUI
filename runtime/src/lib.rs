@@ -464,7 +464,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa verified model pivot and independent preview camera (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa live character pivot fine height stable viewport (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -4687,6 +4687,10 @@ thread_local! {
     static LARGE_PREVIEW_LAYOUT: Cell<Option<LargePreviewLayout>> = const { Cell::new(None) };
     static LARGE_PREVIEW_TEXTURE: Cell<Option<LargePreviewTexture>> = const { Cell::new(None) };
     static LARGE_PREVIEW_DRAW: Cell<Option<LargePreviewDraw>> = const { Cell::new(None) };
+    // Capture the normal portrait aspect once, before resizing its
+    // render texture. Do not feed subsequent reflow sizes back into
+    // the viewer's target viewport.
+    static LARGE_PREVIEW_ASPECT: Cell<Option<(usize,usize,f64)>> = const { Cell::new(None) };
     static LARGE_PREVIEW_BACKGROUND: Cell<usize> = const { Cell::new(0) };
     static PREVIEW_PITCH_LAST: Cell<i32> = const { Cell::new(0) };
     static PREVIEW_CAMERA_FAILED: Cell<bool> = const { Cell::new(false) };
@@ -4925,19 +4929,24 @@ fn apply_large_preview(api: &'static HashLinkApi, window: *mut VDynamic) -> Opti
     if preview_number(api,parent,"matB")?.abs()>0.0001 || preview_number(api,parent,"matC")?.abs()>0.0001 { return None; }
     let original=preview_transform(api,root)?;
     if [sw,sh,rw,rh,pa,pd,original[2],original[3]].iter().any(|&v| v<=0.0001) { return None; }
-    // Both viewers share the portrait's exact vertical extent.
-    // The wide viewer only adds horizontal viewing area, so switching
-    // modes does not change vertical pixel magnification or zoom state.
+    // Freeze the portrait aspect while the viewer is open. Flow's
+    // calculatedWidth may change after the render texture changes.
+    // Recomputing the viewport from that width each frame made the
+    // panel grow sideways. Only the screen dimensions may change.
+    let aspect=LARGE_PREVIEW_ASPECT.with(|s|{
+        if let Some((w,v,a))=s.get(){
+            if w==window as usize && v==view as usize{return a;}
+        }
+        let a=rw*pa*original[2]/(rh*pd*original[3]);
+        s.set(Some((window as usize,view as usize,a)));
+        a
+    });
+    if !aspect.is_finite() || !(0.05..=10.0).contains(&aspect){return None;}
     let mode=LARGE_PREVIEW_MODE.with(|s|s.get());
-    let factor=(0.94*sw/(rw*pa*original[2]))
-        .min(0.94*sh/(rh*pd*original[3]));
-    let portrait_sx=original[2]*factor;
-    let sy=original[3]*factor;
-    let sx=if mode==2 {
-        (0.94*sw/(rw*pa)).max(portrait_sx).min(8.0)
-    }else{
-        portrait_sx
-    };
+    let visible_h=(0.94*sh).min(0.94*sw/aspect);
+    let visible_w=if mode==2{0.94*sw}else{visible_h*aspect};
+    let sx=visible_w/(rw*pa);
+    let sy=visible_h/(rh*pd);
     if !(0.1..=8.0).contains(&sx) || !(0.1..=8.0).contains(&sy) { return None; }
     let written=[(sw*0.5-px)/pa-rw*sx*0.5,(sh*0.5-py)/pd-rh*sy*0.5,sx,sy];
     if !written.iter().all(|v| v.is_finite()) { return None; }
@@ -4953,8 +4962,6 @@ fn apply_large_preview(api: &'static HashLinkApi, window: *mut VDynamic) -> Opti
     // The resized render target must have the aspect of the *displayed*
     // rectangle, not of the original narrow character card. Use an
     // equal pixel-density multiplier on both axes to preserve geometry.
-    let visible_w=rw*sx*pa;
-    let visible_h=rh*sy*pd;
     let density=1.5f64.min(4096.0/visible_w).min(4096.0/visible_h);
     let desired=[(visible_w*density).round() as i32,(visible_h*density).round() as i32];
     let actual=resize_preview_texture(api,view,desired)?;
@@ -5026,6 +5033,7 @@ fn update_large_preview(game: *mut VDynamic) {
     }
     if windows.is_empty() || LARGE_PREVIEW_MODE.with(|s|s.get())==0 {
         LARGE_PREVIEW_MODE.with(|s|s.set(0));
+        LARGE_PREVIEW_ASPECT.with(|s|s.set(None));
         finish_large_preview(api,&windows);
         return;
     }
@@ -5189,12 +5197,21 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64, page
     // Log the fallback explicitly rather than silently orbiting a prefab.
     if state.focus.is_none() {
         if state.focus_retry % 30 == 0 {
-            if let Some((center,size))=preview_model_focus(api,view,model){
+            // Preserve a previously working model bound path. UnitInfo.init
+            // removes its template model from the scene; the displayed
+            // entity is UnitInfo.view.obj. Measure that live object only
+            // when the original candidate fails the scene/bounds checks.
+            let live_model=if unit.is_null(){null_mut()}else{
+                dyn_get_object(api,unit,hash(api,"obj"),"obj").unwrap_or(null_mut())
+            };
+            let measured=preview_model_focus(api,view,model).map(|v|("template",v))
+                .or_else(||preview_model_focus(api,view,live_model).map(|v|("live entity",v)));
+            if let Some((source,(center,size)))=measured{
                 let depth=(0..3).map(|i|(p[i]-center[i])*delta[i]/native_distance).sum::<f64>();
                 if depth.is_finite()&&depth>0.001&&depth<100000.0
                     && size<native_distance*20.0 {
                     state.focus=Some(center);
-                    log_line(&format!("F6/F7 pivot verified: center={center:?} size={size} native target={t:?} depth={depth} camera={p:?}"));
+                    log_line(&format!("F6/F7 pivot verified ({source}): center={center:?} size={size} native target={t:?} depth={depth} camera={p:?}"));
                 } else if state.focus_retry==0 {
                     log_line(&format!("F6/F7 pivot rejected: center={center:?} size={size} depth={depth} native radius={native_distance}"));
                 }
@@ -5244,7 +5261,10 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64, page
         let limit=(distance*10.0).clamp(0.01,100000.0);
         state.pan[0]=(state.pan[0]+(-x*sy-y*cy)*step).clamp(-limit,limit);
         state.pan[1]=(state.pan[1]+(x*cy-y*sy)*step).clamp(-limit,limit);
-        state.pan[2]=(state.pan[2]+z*step).clamp(-limit,limit);
+        // Fine independent height control, scaled to one fifth of
+        // horizontal movement. Limit each height step during slow frames.
+        let height_step=distance*state.log_zoom.exp()*0.13*dt.min(0.0333333333);
+        state.pan[2]=(state.pan[2]+z*height_step).clamp(-limit,limit);
     }
     if state.focus.is_some() || state.yaw!=0.0 || state.pitch!=0.0 || state.log_zoom!=0.0 || state.pan!=[0.0;3] {
         let radius=distance*state.log_zoom.exp();
@@ -5319,6 +5339,29 @@ impl Drop for PreviewBitmapMatrixScope {
             write_number_field(self.api,self.bitmap,key,value);
         }
     }
+}
+fn preview_background_matrix(bg:*mut VDynamic)->Option<PreviewBitmapMatrixScope>{
+    let draw=LARGE_PREVIEW_DRAW.with(|s|s.get())?;
+    let api=resolve_hashlink().ok()?;
+    if bg.is_null() || !type_inherits_named(unsafe{(*bg).t},"h2d.ScaleGrid"){return None;}
+    let w=preview_number(api,bg,"width")?;
+    let h=preview_number(api,bg,"height")?;
+    if w<=0.0||h<=0.0{return None;}
+    let [x,y,vw,vh]=draw.rect;
+    let names=["matA","matB","matC","matD","absX","absY"];
+    let keys=names.map(|name|hash(api,name));
+    let original=[
+        preview_number(api,bg,names[0])?,preview_number(api,bg,names[1])?,
+        preview_number(api,bg,names[2])?,preview_number(api,bg,names[3])?,
+        preview_number(api,bg,names[4])?,preview_number(api,bg,names[5])?,
+    ];
+    let matrix=[vw/w,0.0,0.0,vh/h,x,y];
+    if !matrix.iter().all(|v|v.is_finite()){return None;}
+    let scope=PreviewBitmapMatrixScope{api,bitmap:bg,keys,original};
+    for (key,value) in keys.into_iter().zip(matrix){
+        write_number_field(api,bg,key,value);
+    }
+    Some(scope)
 }
 fn preview_bitmap_matrix(bitmap: *mut VDynamic) -> Option<PreviewBitmapMatrixScope> {
     let draw=LARGE_PREVIEW_DRAW.with(|s|s.get())?;
@@ -5412,8 +5455,12 @@ unsafe extern "system" fn preview_background_draw(bg:*mut VDynamic,ctx:*mut VDyn
     let addr=ORIGINAL_PREVIEW_BACKGROUND_DRAW.load(Ordering::Acquire);
     if addr==0{return;}
     let original:FogBitmapFn=unsafe{std::mem::transmute(addr)};
-    let repeats=if LARGE_PREVIEW_BACKGROUND.with(|s|s.get())==bg as usize && large_preview_visible(){5}else{1};
-    for _ in 0..repeats {unsafe{original(bg,ctx);}}
+    let selected=LARGE_PREVIEW_BACKGROUND.with(|s|s.get())==bg as usize && large_preview_visible();
+    // Draw the background at the exact same fixed rectangle as the
+    // preview texture, rather than waiting for its Flow transform.
+    let scope=if selected{preview_background_matrix(bg)}else{None};
+    for _ in 0..if selected{5}else{1} {unsafe{original(bg,ctx);}}
+    drop(scope);
 }
 
 // Scene.render calls Camera.update again, which can restore the native
