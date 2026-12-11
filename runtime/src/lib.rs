@@ -45,6 +45,9 @@ const HOTKEY_ID: i32 = 0x5754;
 const FOG_HOTKEY_ID: i32 = 0x5755;
 const PREVIEW_HOTKEY_ID: i32 = 0x5756;
 const VK_F7: u32 = 0x76;
+const VK_F6: u32 = 0x75;
+const LARGE_PREVIEW_HOTKEY_ID: i32 = 0x5757;
+static LARGE_PREVIEW_PENDING: AtomicBool = AtomicBool::new(false);
 static PREVIEW_TOGGLE_PENDING: AtomicBool = AtomicBool::new(false);
 const VK_F8: u32 = 0x77;
 const MOD_NOREPEAT_FLAGS: u32 = 0x4000;
@@ -461,7 +464,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa character preview background fix (F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa large character viewer test (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -489,6 +492,10 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
         null_mut(), PREVIEW_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_F7,
     ) != 0;
     log_line(if preview_hotkey_ok { "registered F7 character preview toggle" } else { "could not register F7 character preview toggle" });
+    let large_preview_hotkey_ok = hotkey.virtual_key != VK_F6 && RegisterHotKey(
+        null_mut(), LARGE_PREVIEW_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_F6,
+    ) != 0;
+    log_line(if large_preview_hotkey_ok { "registered F6 large character viewer" } else { "could not register F6 large character viewer" });
     match resolve_hashlink() {
         Ok(api) => {
             let _ = hashes(api);
@@ -499,6 +506,17 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
 
     let mut msg: MSG = zeroed();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        if msg.message == WM_HOTKEY && msg.wParam == LARGE_PREVIEW_HOTKEY_ID as usize {
+            match resolve_hashlink().and_then(ensure_game_update_detour) {
+                Ok(_) => {
+                    DETOUR_INSTALLED.store(true, Ordering::Release);
+                    LARGE_PREVIEW_PENDING.store(true, Ordering::Release);
+                    log_line("F6: large character viewer toggle requested");
+                }
+                Err(err) => log_line(&format!("F6 viewer unavailable: {err}")),
+            }
+            continue;
+        }
         if msg.message == WM_HOTKEY && msg.wParam == PREVIEW_HOTKEY_ID as usize {
             match resolve_hashlink().and_then(ensure_game_update_detour) {
                 Ok(_) => {
@@ -597,6 +615,7 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
         DispatchMessageW(&msg);
     }
 
+    if large_preview_hotkey_ok { UnregisterHotKey(null_mut(), LARGE_PREVIEW_HOTKEY_ID); }
     if preview_hotkey_ok { UnregisterHotKey(null_mut(), PREVIEW_HOTKEY_ID); }
     if fog_hotkey_ok { UnregisterHotKey(null_mut(), FOG_HOTKEY_ID); }
     UnregisterHotKey(null_mut(), HOTKEY_ID);
@@ -619,6 +638,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         return;
     }
 
+    restore_large_preview_layout(game);
     restore_character_preview(game);
     let toggle_requested = PENDING_TOGGLE.swap(false, Ordering::AcqRel);
     let was_hidden = hidden_active();
@@ -653,6 +673,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
             Err(err) => log_line(&format!("toggle skipped: {err}")),
         }
         original(game, dt);
+        update_large_preview(game);
         update_character_preview(game);
         match restore_tavern_hidden_state(game) {
             Ok(changed) if changed > 0 => log_line(&format!("restored {changed} Tavern target(s)")),
@@ -683,6 +704,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
     let battle_scope = BattleInputScope::enter(game, desired_hidden && was_hidden);
     original(game, dt);
     drop(battle_scope);
+    update_large_preview(game);
     update_character_preview(game);
 
     let keep_hidden = hidden_active();
@@ -4609,7 +4631,7 @@ fn restore_character_preview(game: *mut VDynamic) {
 }
 fn update_character_preview(game: *mut VDynamic) {
     let requested = PREVIEW_TOGGLE_PENDING.swap(false,Ordering::AcqRel);
-    if !requested && !PREVIEW_ACTIVE.with(|s| s.get()) { return; }
+    if !requested && !PREVIEW_ACTIVE.with(|s| s.get()) && !large_preview_visible() { return; }
     let Ok(api) = resolve_hashlink() else { return; };
     let windows = preview_windows(api,game);
     if windows.is_empty() {
@@ -4621,7 +4643,7 @@ fn update_character_preview(game: *mut VDynamic) {
         let enabled = PREVIEW_ACTIVE.with(|s| { let n = !s.get(); s.set(n); n });
         log_line(&format!("F7: character preview hidden={enabled}"));
     }
-    if !PREVIEW_ACTIVE.with(|s| s.get()) { return; }
+    if !PREVIEW_ACTIVE.with(|s| s.get()) && !large_preview_visible() { return; }
     let mut hidden = Vec::new();
     for window in windows {
         for id in character_preview_visuals(api,window) {
@@ -4632,6 +4654,293 @@ fn update_character_preview(game: *mut VDynamic) {
         log_line(&format!("F7: hid {} character-column overlay branches",hidden.len()));
     }
     PREVIEW_HIDDEN.with(|s| *s.borrow_mut() = hidden);
+}
+
+// F6: independent enlarged, high-resolution presentation of the
+// existing UnitInfo portrait. Keep the original framing/aspect ratio,
+// render the scene at a larger texture size, and fit the whole column
+// into the current logical UI viewport. No changes to the unit model.
+#[derive(Clone, Copy)]
+struct LargePreviewLayout {
+    window: usize,
+    root: usize,
+    original: [f64;4],
+    written: [f64;4],
+}
+#[derive(Clone, Copy)]
+struct LargePreviewTexture {
+    window: usize,
+    view: usize,
+    display: usize,
+    original: [f64;2],
+    written: [f64;2],
+}
+thread_local! {
+    static LARGE_PREVIEW_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static LARGE_PREVIEW_LAYOUT: Cell<Option<LargePreviewLayout>> = const { Cell::new(None) };
+    static LARGE_PREVIEW_TEXTURE: Cell<Option<LargePreviewTexture>> = const { Cell::new(None) };
+    static LARGE_PREVIEW_HIDDEN: std::cell::RefCell<Vec<PreviewVisual>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static LARGE_PREVIEW_FAILED: Cell<bool> = const { Cell::new(false) };
+}
+static PREVIEW_RESIZE_FN: OnceLock<usize> = OnceLock::new();
+fn large_preview_visible() -> bool {
+    LARGE_PREVIEW_ACTIVE.with(|v| v.get()) && LARGE_PREVIEW_LAYOUT.with(|v| v.get().is_some())
+}
+fn preview_number(api: &HashLinkApi, obj: *mut VDynamic, name: &str) -> Option<f64> {
+    let key = hash(api,name);
+    let ty = lookup_field_type(unsafe { (*obj).t },key,name)?;
+    if unsafe { (*ty).kind } != 6 { return None; }
+    let value = unsafe { (api.dyn_getd)(obj,key) };
+    value.is_finite().then_some(value)
+}
+fn preview_int(api: &HashLinkApi, obj: *mut VDynamic, name: &str) -> Option<i32> {
+    let key = hash(api,name);
+    let ty = lookup_field_type(unsafe { (*obj).t },key,name)?;
+    if unsafe { (*ty).kind } != 3 { return None; }
+    Some(unsafe { (api.dyn_geti)(obj,key,ty) })
+}
+fn preview_bool(api: &HashLinkApi, obj: *mut VDynamic, name: &str) -> Option<bool> {
+    let key = hash(api,name);
+    let ty = lookup_field_type(unsafe { (*obj).t },key,name)?;
+    if unsafe { (*ty).kind } != 7 { return None; }
+    Some(unsafe { (api.dyn_geti)(obj,key,ty) } != 0)
+}
+fn preview_mark_transform(api: &HashLinkApi, obj: *mut VDynamic) {
+    let key = hash(api,"posChanged");
+    if let Some(ty) = lookup_field_type(unsafe { (*obj).t },key,"posChanged") {
+        if unsafe { (*ty).kind } == 7 {
+            unsafe { (api.dyn_seti)(obj,key,ty,1); }
+        }
+    }
+}
+fn preview_transform(api: &HashLinkApi, obj: *mut VDynamic) -> Option<[f64;4]> {
+    Some([preview_number(api,obj,"x")?,preview_number(api,obj,"y")?,
+          preview_number(api,obj,"scaleX")?,preview_number(api,obj,"scaleY")?])
+}
+fn preview_write_transform(api: &HashLinkApi, obj: *mut VDynamic, v: [f64;4]) {
+    for (name,value) in ["x","y","scaleX","scaleY"].into_iter().zip(v) {
+        write_number_field(api,obj,hash(api,name),value);
+    }
+    preview_mark_transform(api,obj);
+}
+fn preview_write_scale(api: &HashLinkApi, obj: *mut VDynamic, v: [f64;2]) {
+    for (name,value) in ["scaleX","scaleY"].into_iter().zip(v) {
+        write_number_field(api,obj,hash(api,name),value);
+    }
+    preview_mark_transform(api,obj);
+}
+fn preview_matches<const N: usize>(a: [f64;N], b: [f64;N]) -> bool {
+    a.into_iter().zip(b).all(|(a,b)| (a-b).abs()<0.00001)
+}
+fn large_preview_parts(api: &HashLinkApi, window: *mut VDynamic) -> Option<(*mut VDynamic,*mut VDynamic)> {
+    let view = dyn_get_object(api,window,hash(api,"unitView"),"unitView")?;
+    if !type_inherits_named(unsafe { (*view).t },"ui.comp.Scene") { return None; }
+    let mut root=view;
+    for _ in 0..4 { root=preview_parent(api,root)?; }
+    let name=dyn_get_object(api,window,hash(api,"unitName"),"unitName")?;
+    if !preview_descends_from(api,name,root) || !preview_descends_from(api,root,window)
+        || !type_inherits_named(unsafe { (*root).t },"h2d.Flow") { return None; }
+    Some((view,root))
+}
+fn large_preview_siblings(api: &HashLinkApi, window: *mut VDynamic, mut child: *mut VDynamic) -> Vec<PreviewVisual> {
+    let mut out=Vec::new();
+    for _ in 0..16 {
+        if child==window { return out; }
+        let Some(parent)=preview_parent(api,child) else { break; };
+        let children=battle_visual_array(api,parent,"children");
+        if !children.contains(&child) || children.len()>128 { break; }
+        for sibling in children {
+            if sibling!=child && preview_parent(api,sibling)==Some(parent) {
+                let id=PreviewVisual{window:window as usize,object:sibling as usize};
+                if !out.contains(&id) { out.push(id); }
+            }
+        }
+        child=parent;
+    }
+    Vec::new()
+}
+// Exact HLB7 callback used by ui.comp.Scene onAfterReflow. Its 51
+// bytecode operations allocate a color texture, matching depth buffer,
+// and set the display bitmap's tile from Flow inner width and height.
+// Resolve through the validated function table, not a native address.
+fn resolve_preview_resize(api: &HashLinkApi) -> Option<CameraMatrixUpdateFn> {
+    if let Some(&addr)=PREVIEW_RESIZE_FN.get() {
+        return Some(unsafe { std::mem::transmute(addr) });
+    }
+    let rt=find_runtime_context(api).ok()?;
+    let regions=collect_regions();
+    let code=CodeMetadata::read(&regions,rt.code)?;
+    if code.version!=7 { return None; }
+    let idx=read_usize_if_readable(&regions,rt.module+HL_MODULE_FUNCTIONS_INDEXES_OFFSET)?;
+    let ptr=read_usize_if_readable(&regions,rt.module+HL_MODULE_FUNCTIONS_PTRS_OFFSET)?;
+    let fi=29266usize;
+    if fi>=code.nfunctions.checked_add(code.nnatives)? { return None; }
+    let mi=read_i32_if_readable(&regions,idx+fi*4)?;
+    if mi<0 || mi as usize>=code.nfunctions { return None; }
+    let f=unsafe { &*(code.functions as *const HlFunctionV7).add(mi as usize) };
+    if f.findex!=fi as i32 || f.nops!=51 || f.nregs!=18 { return None; }
+    let addr=read_usize_if_readable(&regions,ptr+fi*size_of::<usize>())?;
+    if addr==0 || !is_range_readable(&regions,addr,64) { return None; }
+    let _=PREVIEW_RESIZE_FN.set(addr);
+    Some(unsafe { std::mem::transmute(addr) })
+}
+fn preview_texture_size(api: &HashLinkApi, view: *mut VDynamic) -> Option<[i32;2]> {
+    let tex=dyn_get_object(api,view,hash(api,"renderTexture"),"renderTexture")?;
+    if !type_inherits_named(unsafe { (*tex).t },"h3d.mat.Texture") { return None; }
+    Some([preview_int(api,tex,"width")?,preview_int(api,tex,"height")?])
+}
+fn preview_inner_size(api: &HashLinkApi, view: *mut VDynamic) -> Option<([f64;2],[i32;2])> {
+    if preview_bool(api,view,"needReflow")? { return None; }
+    let outer=[preview_number(api,view,"calculatedWidth")?,preview_number(api,view,"calculatedHeight")?];
+    let padding=[preview_int(api,view,"paddingLeft")?+preview_int(api,view,"paddingRight")?,
+                 preview_int(api,view,"paddingTop")?+preview_int(api,view,"paddingBottom")?];
+    // get_innerWidth/Height use ceil(calculatedSize - epsilon) - padding.
+    let inner=[(outer[0]-0.0001).ceil() as i32-padding[0],(outer[1]-0.0001).ceil() as i32-padding[1]];
+    if inner.iter().any(|&v| !(32..=4096).contains(&v)) { return None; }
+    Some((outer,inner))
+}
+struct PreviewResizeScope {
+    api: &'static HashLinkApi,
+    view: *mut VDynamic,
+    outer: [f64;2],
+}
+impl Drop for PreviewResizeScope {
+    fn drop(&mut self) {
+        write_number_field(self.api,self.view,hash(self.api,"calculatedWidth"),self.outer[0]);
+        write_number_field(self.api,self.view,hash(self.api,"calculatedHeight"),self.outer[1]);
+    }
+}
+fn resize_preview_texture(api: &'static HashLinkApi, view: *mut VDynamic, desired: [i32;2]) -> Option<[i32;2]> {
+    let (outer,inner)=preview_inner_size(api,view)?;
+    if desired.iter().any(|&v| !(32..=4096).contains(&v)) { return None; }
+    if preview_texture_size(api,view)==Some(desired) { return Some(desired); }
+    let resize=resolve_preview_resize(api)?;
+    let guard=PreviewResizeScope{api,view,outer};
+    write_number_field(api,view,hash(api,"calculatedWidth"),outer[0]+(desired[0]-inner[0]) as f64);
+    write_number_field(api,view,hash(api,"calculatedHeight"),outer[1]+(desired[1]-inner[1]) as f64);
+    unsafe { resize(view); }
+    drop(guard);
+    preview_texture_size(api,view)
+}
+fn restore_large_preview_layout(game: *mut VDynamic) {
+    let layout=LARGE_PREVIEW_LAYOUT.with(|s| s.replace(None));
+    let hidden=LARGE_PREVIEW_HIDDEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    if layout.is_none() && hidden.is_empty() { return; }
+    let Ok(api)=resolve_hashlink() else { return; };
+    for window in preview_windows(api,game) {
+        let Some((_,root))=large_preview_parts(api,window) else { continue; };
+        if let Some(old)=layout {
+            if old.window==window as usize && old.root==root as usize
+                && preview_transform(api,root).map_or(false,|v| preview_matches(v,old.written)) {
+                preview_write_transform(api,root,old.original);
+            }
+        }
+        for id in large_preview_siblings(api,window,root) {
+            if hidden.contains(&id) { preview_set_visible(api,id.object as *mut VDynamic,true); }
+        }
+    }
+}
+fn finish_large_preview(api: &'static HashLinkApi, windows: &[*mut VDynamic]) {
+    let Some(old)=LARGE_PREVIEW_TEXTURE.with(|s| s.replace(None)) else { return; };
+    for &window in windows {
+        if old.window!=window as usize { continue; }
+        let Some((view,_))=large_preview_parts(api,window) else { continue; };
+        if old.view!=view as usize { continue; }
+        let Some(display)=dyn_get_object(api,view,hash(api,"display"),"display") else { continue; };
+        if old.display!=display as usize { continue; }
+        if let Some((_,inner))=preview_inner_size(api,view) {
+            let _=resize_preview_texture(api,view,inner);
+        }
+        preview_write_scale(api,display,old.original);
+    }
+}
+fn apply_large_preview(api: &'static HashLinkApi, window: *mut VDynamic) -> Option<()> {
+    let (view,root)=large_preview_parts(api,window)?;
+    let parent=preview_parent(api,root)?;
+    let mut scene=parent;
+    for _ in 0..24 {
+        if type_inherits_named(unsafe { (*scene).t },"h2d.Scene") { break; }
+        scene=preview_parent(api,scene)?;
+    }
+    if !type_inherits_named(unsafe { (*scene).t },"h2d.Scene") { return None; }
+    let sw=preview_int(api,scene,"width")? as f64;
+    let sh=preview_int(api,scene,"height")? as f64;
+    let rw=preview_number(api,root,"calculatedWidth")?;
+    let rh=preview_number(api,root,"calculatedHeight")?;
+    let pa=preview_number(api,parent,"matA")?;
+    let pd=preview_number(api,parent,"matD")?;
+    let px=preview_number(api,parent,"absX")?;
+    let py=preview_number(api,parent,"absY")?;
+    if preview_number(api,parent,"matB")?.abs()>0.0001 || preview_number(api,parent,"matC")?.abs()>0.0001 { return None; }
+    let original=preview_transform(api,root)?;
+    if [sw,sh,rw,rh,pa,pd,original[2],original[3]].iter().any(|&v| v<=0.0001) { return None; }
+    let factor=(0.94*sw/(rw*pa*original[2])).min(0.94*sh/(rh*pd*original[3])).clamp(0.1,4.0);
+    let sx=original[2]*factor;
+    let sy=original[3]*factor;
+    let written=[(sw*0.5-px)/pa-rw*sx*0.5,(sh*0.5-py)/pd-rh*sy*0.5,sx,sy];
+    if !written.iter().all(|v| v.is_finite()) { return None; }
+    let (_,inner)=preview_inner_size(api,view)?;
+    let display=dyn_get_object(api,view,hash(api,"display"),"display")?;
+    if !type_inherits_named(unsafe { (*display).t },"h2d.Bitmap") { return None; }
+    let disp_transform=preview_transform(api,display)?;
+    let old_texture=LARGE_PREVIEW_TEXTURE.with(|s| s.get());
+    let current=[disp_transform[2],disp_transform[3]];
+    let base=old_texture.filter(|s| s.window==window as usize && s.view==view as usize
+        && s.display==display as usize && preview_matches(current,s.written)).map_or(current,|s| s.original);
+    if base.iter().any(|&v| v<=0.0001) { return None; }
+    // Supersample even when the window already occupies most of the
+    // display. Uniform sizing keeps the original camera framing.
+    let render_factor=factor.max(1.5).min(4096.0/inner[0] as f64).min(4096.0/inner[1] as f64);
+    let desired=[(inner[0] as f64*render_factor).round() as i32,
+                 (inner[1] as f64*render_factor).round() as i32];
+    let actual=resize_preview_texture(api,view,desired)?;
+    if actual.iter().any(|&v| !(32..=4096).contains(&v)) { return None; }
+    let display_scale=[base[0]*inner[0] as f64/actual[0] as f64,
+                       base[1]*inner[1] as f64/actual[1] as f64];
+    preview_write_scale(api,display,display_scale);
+    LARGE_PREVIEW_TEXTURE.with(|s| s.set(Some(LargePreviewTexture{
+        window:window as usize,view:view as usize,display:display as usize,original:base,written:display_scale,
+    })));
+    preview_write_transform(api,root,written);
+    LARGE_PREVIEW_LAYOUT.with(|s| s.set(Some(LargePreviewLayout{window:window as usize,root:root as usize,original,written})));
+    let mut hidden=Vec::new();
+    for id in large_preview_siblings(api,window,root) {
+        if preview_set_visible(api,id.object as *mut VDynamic,false) { hidden.push(id); }
+    }
+    LARGE_PREVIEW_HIDDEN.with(|s| *s.borrow_mut()=hidden);
+    if old_texture.is_none() {
+        log_line(&format!("F6 viewer: logical screen={sw}x{sh}, column scale={factor}, native texture={actual:?} (was {inner:?})"));
+    }
+    Some(())
+}
+fn update_large_preview(game: *mut VDynamic) {
+    let requested=LARGE_PREVIEW_PENDING.swap(false,Ordering::AcqRel);
+    if !requested && !LARGE_PREVIEW_ACTIVE.with(|s|s.get()) { return; }
+    let Ok(api)=resolve_hashlink() else { return; };
+    let windows=preview_windows(api,game);
+    if requested {
+        LARGE_PREVIEW_FAILED.with(|s|s.set(false));
+        let enabled=LARGE_PREVIEW_ACTIVE.with(|s|{let v=!s.get()&&!windows.is_empty();s.set(v);v});
+        log_line(&format!("F6: large character viewer={enabled}"));
+    }
+    if windows.is_empty() || !LARGE_PREVIEW_ACTIVE.with(|s|s.get()) {
+        LARGE_PREVIEW_ACTIVE.with(|s|s.set(false));
+        finish_large_preview(api,&windows);
+        return;
+    }
+    let window=*windows.last().unwrap();
+    // Drop resources only from the currently live window. Do not retain
+    // stale scene pointers across a character-window rebuild.
+    if LARGE_PREVIEW_TEXTURE.with(|s|s.get()).map_or(false,|old| {
+        large_preview_parts(api,window).map_or(true,|(v,_)| old.window!=window as usize||old.view!=v as usize)
+    }) { finish_large_preview(api,&windows); }
+    if apply_large_preview(api,window).is_none() {
+        if !LARGE_PREVIEW_FAILED.with(|s|s.replace(true)) {
+            log_line("F6 viewer: layout or native texture resize unavailable; retaining normal view");
+        }
+        finish_large_preview(api,&windows);
+    }
 }
 
 fn push_battle_extra(out: &mut Vec<BattleExtraId>, battle: *mut VDynamic,
