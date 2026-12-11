@@ -464,7 +464,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa portrait and wide character viewer (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa fine character viewer tilt (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -5125,7 +5125,9 @@ fn apply_preview_freecam(api: &HashLinkApi, window: *mut VDynamic, dt: f64) -> O
         state.yaw=(state.yaw+held_axis(VK_NUMPAD1,VK_NUMPAD3)*rate*dt)
             .rem_euclid(std::f64::consts::TAU);
         let pitch_axis=held_axis(VK_NUMPAD9,VK_NUMPAD7);
-        let pitch=pitch_axis*rate*dt;
+        // Fine pitch control for both portrait and wide character viewers.
+        // Keep yaw, pan and zoom at their established rates.
+        let pitch=pitch_axis*0.13*dt;
         if pitch!=0.0 {
             state.pitch=(base_pitch+state.pitch+pitch).clamp(-pole,pole)-base_pitch;
         }
