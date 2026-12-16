@@ -251,7 +251,10 @@ struct HlFunctionV7 {
 // Keep version-specific identities together so future updates only need
 // a new checked profile, not changes to camera or rendering behavior.
 struct Hlb7Build {
-    file_size: i32,
+    // The on-disk HLB7 length and the length reported by the running
+    // HashLink loader can differ. Accept only individually observed
+    // lengths for the same exact build ID and metadata counts.
+    file_sizes: &'static [i32],
     build_id: [u8;16],
     counts: [i32;10],
     game_update: usize,
@@ -260,13 +263,13 @@ struct Hlb7Build {
 }
 static HLB7_BUILDS: [Hlb7Build;2] = [
     Hlb7Build {
-        file_size: 21732517,
+        file_sizes: &[21732517],
         build_id: [0x07,0x6b,0xd2,0x5b,0x10,0x02,0x35,0x0b,0x66,0x00,0xb1,0xbd,0x1a,0x59,0xbb,0x66],
         counts: [1763,458,91705,0,54145,39735,613,62551,32632,61601],
         game_update: 4466, minimap_init: 17590, preview_resize: 29268,
     },
     Hlb7Build {
-        file_size: 21735083,
+        file_sizes: &[21735083, 21733902],
         build_id: [0x3b,0x67,0x3c,0x69,0x3a,0x5d,0xc0,0xaf,0x17,0x92,0x03,0xaf,0x34,0x72,0xff,0x50],
         counts: [1763,458,91707,0,54145,39736,613,62553,32633,61603],
         game_update: 4466, minimap_init: 17592, preview_resize: 29270,
@@ -296,7 +299,7 @@ impl CodeMetadata {
             // A different HLB7 layout/build fails closed rather than dereferencing
             // an unverified type table.
             let profile = hlb7_profile(c.nfunctions as usize)?;
-            if c.file_size != profile.file_size || c.build_id != profile.build_id
+            if !profile.file_sizes.contains(&c.file_size) || c.build_id != profile.build_id
                 || [c.nints,c.nfloats,c.nstrings,c.nbytes,c.ntypes,c.nglobals,c.nnatives,c.nfunctions,c.nconstants,c.entrypoint]
                     != profile.counts {
                 return None;
@@ -493,7 +496,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa December 15 compatibility (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa December 15 runtime header fix (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -1973,32 +1976,33 @@ fn find_runtime_context(api: &HashLinkApi) -> Result<RuntimeContext, String> {
     // then look for the module's back-reference to the validated code.
     if resolved.is_none() {
         log_line(&format!("main_context lookup failed ({matches} candidates); trying exact Fardensa header"));
-        // Try the newest verified build first.
-        for profile in HLB7_BUILDS.iter().rev() {
-        let header_word = 7usize | ((profile.file_size as usize) << 32);
-        let mut codes = Vec::new();
-        scan_runtime_words(&regions, header_word, |address| {
-            if is_range_readable(&regions,address,24) {
-                let id = unsafe { slice::from_raw_parts((address+8) as *const u8,16) };
-                if id == &profile.build_id[..] {
-                    let metadata_ok = CodeMetadata::read(&regions,address).is_some();
-                    let header: Vec<String> = (0..52).map(|i|
-                        read_i32_if_readable(&regions,address+i*4)
-                            .map(|n| format!("{:08x}", n as u32)).unwrap_or_else(|| "-".to_owned())).collect();
-                    log_line(&format!("Fardensa code header at {address:#x} metadata_valid={metadata_ok} words={}", header.join(" ")));
-                    if metadata_ok { codes.push(address); }
+        // Try each observed runtime header, newest build first.
+        'profiles: for profile in HLB7_BUILDS.iter().rev() {
+            for &file_size in profile.file_sizes {
+                let header_word = 7usize | ((file_size as usize) << 32);
+                let mut codes = Vec::new();
+                scan_runtime_words(&regions, header_word, |address| {
+                    if is_range_readable(&regions,address,24) {
+                        let id = unsafe { slice::from_raw_parts((address+8) as *const u8,16) };
+                        if id == &profile.build_id[..] {
+                            let metadata_ok = CodeMetadata::read(&regions,address).is_some();
+                            let header: Vec<String> = (0..52).map(|i|
+                                read_i32_if_readable(&regions,address+i*4)
+                                    .map(|n| format!("{:08x}", n as u32)).unwrap_or_else(|| "-".to_owned())).collect();
+                            log_line(&format!("Fardensa code header at {address:#x} metadata_valid={metadata_ok} words={}", header.join(" ")));
+                            if metadata_ok { codes.push(address); }
+                        }
+                    }
+                    codes.len() >= 4
+                });
+                for code in codes {
+                    scan_runtime_words(&regions, code, |module| {
+                        resolved = validate_code_module(&regions, 0, code, module);
+                        resolved.is_some()
+                    });
+                    if resolved.is_some() { break 'profiles; }
                 }
             }
-            codes.len() >= 4
-        });
-        for code in codes {
-            scan_runtime_words(&regions, code, |module| {
-                resolved = validate_code_module(&regions, 0, code, module);
-                resolved.is_some()
-            });
-            if resolved.is_some() { break; }
-        }
-        if resolved.is_some() { break; }
         }
     }
     if let Some(runtime) = resolved {
