@@ -247,6 +247,34 @@ struct HlFunctionV7 {
     obj: *mut HlTypeObj,
     field_name: *const u16,
 }
+// Verified HLB7 profiles, extracted from the original game bytecode.
+// Keep version-specific identities together so future updates only need
+// a new checked profile, not changes to camera or rendering behavior.
+struct Hlb7Build {
+    file_size: i32,
+    build_id: [u8;16],
+    counts: [i32;10],
+    game_update: usize,
+    minimap_init: usize,
+    preview_resize: usize,
+}
+static HLB7_BUILDS: [Hlb7Build;2] = [
+    Hlb7Build {
+        file_size: 21732517,
+        build_id: [0x07,0x6b,0xd2,0x5b,0x10,0x02,0x35,0x0b,0x66,0x00,0xb1,0xbd,0x1a,0x59,0xbb,0x66],
+        counts: [1763,458,91705,0,54145,39735,613,62551,32632,61601],
+        game_update: 4466, minimap_init: 17590, preview_resize: 29268,
+    },
+    Hlb7Build {
+        file_size: 21735083,
+        build_id: [0x3b,0x67,0x3c,0x69,0x3a,0x5d,0xc0,0xaf,0x17,0x92,0x03,0xaf,0x34,0x72,0xff,0x50],
+        counts: [1763,458,91707,0,54145,39736,613,62553,32633,61603],
+        game_update: 4466, minimap_init: 17592, preview_resize: 29270,
+    },
+];
+fn hlb7_profile(nfunctions: usize) -> Option<&'static Hlb7Build> {
+    HLB7_BUILDS.iter().find(|b| b.counts[7] as usize == nfunctions)
+}
 #[derive(Clone, Copy)]
 struct CodeMetadata {
     version: i32,
@@ -267,9 +295,10 @@ impl CodeMetadata {
             // Counts and build ID extracted from the supplied Fardensa hlboot.dat.
             // A different HLB7 layout/build fails closed rather than dereferencing
             // an unverified type table.
-            if c.file_size != 21732517 || c.build_id != [0x07,0x6b,0xd2,0x5b,0x10,0x02,0x35,0x0b,0x66,0x00,0xb1,0xbd,0x1a,0x59,0xbb,0x66]
-                || (c.nints,c.nfloats,c.nstrings,c.nbytes,c.ntypes,c.nglobals,c.nnatives,c.nfunctions,c.nconstants,c.entrypoint)
-                    != (1763,458,91705,0,54145,39735,613,62551,32632,61601) {
+            let profile = hlb7_profile(c.nfunctions as usize)?;
+            if c.file_size != profile.file_size || c.build_id != profile.build_id
+                || [c.nints,c.nfloats,c.nstrings,c.nbytes,c.ntypes,c.nglobals,c.nnatives,c.nfunctions,c.nconstants,c.entrypoint]
+                    != profile.counts {
                 return None;
             }
             Self { version, ntypes: c.ntypes as usize, nglobals: c.nglobals as usize,
@@ -464,7 +493,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa December 11 compatibility (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa December 15 compatibility (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -1944,12 +1973,14 @@ fn find_runtime_context(api: &HashLinkApi) -> Result<RuntimeContext, String> {
     // then look for the module's back-reference to the validated code.
     if resolved.is_none() {
         log_line(&format!("main_context lookup failed ({matches} candidates); trying exact Fardensa header"));
-        let header_word = 7usize | (21732517usize << 32);
+        // Try the newest verified build first.
+        for profile in HLB7_BUILDS.iter().rev() {
+        let header_word = 7usize | ((profile.file_size as usize) << 32);
         let mut codes = Vec::new();
         scan_runtime_words(&regions, header_word, |address| {
             if is_range_readable(&regions,address,24) {
                 let id = unsafe { slice::from_raw_parts((address+8) as *const u8,16) };
-                if id == [0x07,0x6b,0xd2,0x5b,0x10,0x02,0x35,0x0b,0x66,0x00,0xb1,0xbd,0x1a,0x59,0xbb,0x66] {
+                if id == &profile.build_id[..] {
                     let metadata_ok = CodeMetadata::read(&regions,address).is_some();
                     let header: Vec<String> = (0..52).map(|i|
                         read_i32_if_readable(&regions,address+i*4)
@@ -1966,6 +1997,8 @@ fn find_runtime_context(api: &HashLinkApi) -> Result<RuntimeContext, String> {
                 resolved.is_some()
             });
             if resolved.is_some() { break; }
+        }
+        if resolved.is_some() { break; }
         }
     }
     if let Some(runtime) = resolved {
@@ -1992,8 +2025,8 @@ fn validate_code_module(regions: &[MemoryRegion], main_context: usize, code: usi
     // expected Game.update through typed metadata before accepting.
     let site = find_method_site_from_metadata(&runtime,"Game","update")?;
     if metadata.version == 7 {
-        const GAME_UPDATE_FARDENSA: usize = 4466;
-        if read_usize_if_readable(regions,ptrs.checked_add(GAME_UPDATE_FARDENSA*size_of::<usize>())?)? != site.start { return None; }
+        let fi = hlb7_profile(metadata.nfunctions)?.game_update;
+        if fi >= table_len || read_usize_if_readable(regions,ptrs.checked_add(fi*size_of::<usize>())?)? != site.start { return None; }
     }
     NEW_HASHLINK_RUNTIME.store(metadata.version == 7, Ordering::Release);
     log_line(&format!("validated HashLink bytecode version {} ({} functions), module={module:#x}", metadata.version,metadata.nfunctions));
@@ -4014,10 +4047,17 @@ fn prepare_tile_branch_patch(api: &HashLinkApi) -> Result<TileBranchPatch, Strin
     if code.version != 7 { return Err("tile branch test requires the validated Fardensa build".into()); }
     let indices = read_usize_if_readable(&regions, runtime.module + HL_MODULE_FUNCTIONS_INDEXES_OFFSET)
         .ok_or("missing function indices")?;
-    let mi = read_i32_if_readable(&regions, indices + 17590*4).ok_or("missing MiniMap function index")?;
+    let fi = hlb7_profile(code.nfunctions).ok_or("unknown HLB7 profile")?.minimap_init;
+    if fi >= code.nfunctions + code.nnatives { return Err("invalid MiniMap function number".into()); }
+    let ptrs = read_usize_if_readable(&regions, runtime.module + HL_MODULE_FUNCTIONS_PTRS_OFFSET)
+        .ok_or("missing function pointers")?;
+    if read_usize_if_readable(&regions, ptrs + fi*size_of::<usize>()) != Some(site.start) {
+        return Err("MiniMap function does not match named metadata".into());
+    }
+    let mi = read_i32_if_readable(&regions, indices + fi*4).ok_or("missing MiniMap function index")?;
     if mi < 0 || mi as usize >= code.nfunctions { return Err("invalid MiniMap metadata index".into()); }
     let f = unsafe { &*(code.functions as *const HlFunctionV7).add(mi as usize) };
-    if f.findex != 17590 || f.nops != 2309 || f.nregs != 182 {
+    if f.findex != fi as i32 || f.nops != 2309 || f.nregs != 182 {
         return Err("unexpected MiniMap.init bytecode layout".into());
     }
     let jit = read_usize_if_readable(&regions, runtime.module + 0x30).ok_or("missing JIT base")?;
@@ -4805,7 +4845,7 @@ fn resolve_preview_resize(api: &HashLinkApi) -> Option<CameraMatrixUpdateFn> {
     if code.version!=7 { return None; }
     let idx=read_usize_if_readable(&regions,rt.module+HL_MODULE_FUNCTIONS_INDEXES_OFFSET)?;
     let ptr=read_usize_if_readable(&regions,rt.module+HL_MODULE_FUNCTIONS_PTRS_OFFSET)?;
-    let fi=29268usize;
+    let fi=hlb7_profile(code.nfunctions)?.preview_resize;
     if fi>=code.nfunctions.checked_add(code.nnatives)? { return None; }
     let mi=read_i32_if_readable(&regions,idx+fi*4)?;
     if mi<0 || mi as usize>=code.nfunctions { return None; }
