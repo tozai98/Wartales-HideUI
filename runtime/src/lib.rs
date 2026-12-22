@@ -261,7 +261,7 @@ struct Hlb7Build {
     minimap_init: usize,
     preview_resize: usize,
 }
-static HLB7_BUILDS: [Hlb7Build;2] = [
+static HLB7_BUILDS: [Hlb7Build;3] = [
     Hlb7Build {
         file_sizes: &[21732517],
         build_id: [0x07,0x6b,0xd2,0x5b,0x10,0x02,0x35,0x0b,0x66,0x00,0xb1,0xbd,0x1a,0x59,0xbb,0x66],
@@ -273,6 +273,13 @@ static HLB7_BUILDS: [Hlb7Build;2] = [
         build_id: [0x3b,0x67,0x3c,0x69,0x3a,0x5d,0xc0,0xaf,0x17,0x92,0x03,0xaf,0x34,0x72,0xff,0x50],
         counts: [1763,458,91707,0,54145,39736,613,62553,32633,61603],
         game_update: 4466, minimap_init: 17592, preview_resize: 29270,
+    },
+    // December 22 game update: disk and live HLB7 header agree.
+    Hlb7Build {
+        file_sizes: &[21735557],
+        build_id: [0xfd,0xd1,0x08,0x08,0x9e,0x17,0x46,0x05,0x07,0xfa,0xa7,0x8f,0xe9,0x38,0x94,0x31],
+        counts: [1763,458,91712,0,54151,39736,613,62558,32633,61608],
+        game_update: 4469, minimap_init: 17596, preview_resize: 29275,
     },
 ];
 fn hlb7_profile(nfunctions: usize) -> Option<&'static Hlb7Build> {
@@ -496,7 +503,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa December 15 runtime header fix (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa December 22 compatibility (F6/F7/F8/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
