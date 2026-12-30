@@ -506,7 +506,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa December 30 tomb exit arrows hidden; Photo Mode only directional light and dynamic shadows (F6/F7/F8/F10, Num/)");
+    log_line("worker thread started | Photo Mode Fardensa December 30 tomb XYZ camera and exit arrows; Photo Mode only directional light and dynamic shadows (F6/F7/F8/F10, Num/)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -632,11 +632,6 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                         }
                         if let Err(err) = ensure_title_update_detour(api) {
                             log_line(&format!("title update hook failed: {err}"));
-                        }
-                        // Hide tomb arrows independently of the Num/ light.
-                        // Install the shared render hook on Photo Mode entry.
-                        if let Err(err) = ensure_tomb_render_hook(api) {
-                            log_line(&format!("tomb visual render hook failed: {err}"));
                         }
                         if let Err(err) = ensure_pitch_input_detour(api) {
                             log_line(&format!("extended pitch hook failed: {err}"));
@@ -825,28 +820,20 @@ thread_local! {
     static TOMB_DIR_LIGHT: Cell<*mut TombLiveLight> = const { Cell::new(null_mut()) };
 }
 fn ensure_tomb_ambient_render_detour(api: &HashLinkApi) -> Result<(), String> {
-    // The render hook can already be installed for arrow hiding, but
-    // resolve the optional directional-light APIs only when Num/ is used.
-    if TOMB_DIR_API.get().is_none() {
-        let rt = find_runtime_context(api)?;
-        let native = resolve_tomb_dir_api(api, &rt)
-            .ok_or_else(|| "native directional light/shadow APIs unavailable; no lighting changes applied".to_string())?;
-        let _ = TOMB_DIR_API.set(native);
-        log_line("Num/: directional light/shadow APIs resolved");
-    }
-    ensure_tomb_render_hook(api)
-}
-fn ensure_tomb_render_hook(api: &HashLinkApi) -> Result<(), String> {
+    // Restore the Build 65 hook timing: only Num/ installs Game.render.
     if ORIGINAL_TOMB_AMBIENT_RENDER.load(Ordering::Acquire) != 0 { return Ok(()); }
     if preview_gc_root_fns().is_none() {
         return Err("required HashLink GC exports unavailable".to_string());
     }
     let rt = find_runtime_context(api)?;
+    let native = resolve_tomb_dir_api(api, &rt)
+        .ok_or_else(|| "native directional light/shadow APIs unavailable; no lighting changes applied".to_string())?;
+    let _ = TOMB_DIR_API.set(native);
     let site = find_method_site_from_metadata(&rt, "Game", "render")
         .ok_or_else(|| "Game.render not found".to_string())?;
     install_checked_map_detour(site.start, tomb_ambient_render_detour as *const c_void,
         &ORIGINAL_TOMB_AMBIENT_RENDER)?;
-    log_line("Photo Mode: installed tomb render hook (arrows and optional directional light)");
+    log_line("Num/: installed Photo Mode only directional light with dynamic shadows; ambient untouched");
     Ok(())
 }
 fn tomb_obj(api: &HashLinkApi, obj: *mut VDynamic, name: &str) -> Option<*mut VDynamic> {
@@ -894,9 +881,9 @@ impl Drop for TombLightRoot {
 // world.Ruins.init loads exactly four arrow models into its own
 // Array<Object>. world.Ruins.update also reads their visibility bit for
 // cursor-light intensity. Hide ONLY the currently visible arrow roots
-// during Game.render and restore that bit before simulation resumes.
-// Reuse the native GC roots so a scene change during render cannot leave
-// a stale object address to restore.
+// after Game.update and restore that bit before the next simulation.
+// This uses the existing Game.update detour, not an extra render hook.
+// Native GC roots keep the saved models valid until the next update.
 static TOMB_ARROWS_LOGGED: AtomicBool = AtomicBool::new(false);
 struct TombArrowScope {
     api: &'static HashLinkApi,
@@ -933,6 +920,131 @@ impl Drop for TombArrowScope {
             set_slot_model_visible(self.api, root.ptr(), true);
         }
     }
+}
+
+// Keep tomb presentation changes in the already installed Game.update
+// detour. In particular do not install Game.render before the legacy
+// camera hooks on F10. The optional light retains its independent Num/
+// hook and has no interaction with this state.
+#[derive(Clone, Copy, Default)]
+struct TombPanState {
+    mode: usize,
+    room: usize,
+    camera: usize,
+    pan: [f64; 3],
+    applied: Option<CampApplied>,
+}
+thread_local! {
+    static TOMB_PAN: Cell<TombPanState> = Cell::new(TombPanState::default());
+    static TOMB_ARROW_FRAME: std::cell::RefCell<Option<TombArrowScope>> = const { std::cell::RefCell::new(None) };
+}
+static TOMB_PAN_LOGGED: AtomicBool = AtomicBool::new(false);
+static TOMB_PAN_FAILED: AtomicBool = AtomicBool::new(false);
+
+fn restore_tomb_frame_visuals(game: *mut VDynamic) {
+    // Restore arrows before world.Ruins.update uses their visibility
+    // bits in the cursor-light calculation.
+    TOMB_ARROW_FRAME.with(|s| drop(s.borrow_mut().take()));
+    let mut state = TOMB_PAN.with(Cell::get);
+    let applied = state.applied.take();
+    if let Some(applied) = applied {
+        if let Some(api) = HASHLINK.get() {
+            if let Some((mode, _)) = active_tomb(api, game) {
+                if mode as usize == state.mode {
+                    if let Some((camera, _, _, _)) = scene_camera_vectors(api, mode) {
+                        if camera as usize == state.camera {
+                            undo_camp_camera(api, mode, applied);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    TOMB_PAN.with(|s| s.set(state));
+}
+
+fn apply_tomb_frame_visuals(game: *mut VDynamic, dt: f64) {
+    let Some(api) = HASHLINK.get() else { return; };
+    if !tomb_photo_active() {
+        TOMB_PAN.with(|s| s.set(TombPanState::default()));
+        return;
+    }
+    let Some((mode, _)) = active_tomb(api, game) else {
+        TOMB_PAN.with(|s| s.set(TombPanState::default()));
+        return;
+    };
+    TOMB_ARROW_FRAME.with(|s| *s.borrow_mut() = TombArrowScope::begin(api, mode));
+    if apply_tomb_pan(api, mode, dt).is_none() && !TOMB_PAN_FAILED.swap(true, Ordering::Relaxed) {
+        log_line("Photo Mode: tomb XYZ camera unavailable; native camera unchanged");
+    }
+}
+fn apply_tomb_pan(api: &HashLinkApi, mode: *mut VDynamic, dt: f64) -> Option<()> {
+    let (camera, pos, target, _) = scene_camera_vectors(api, mode)?;
+    let keys = camp_vector_keys(api, pos, target)?;
+    let refresh = preview_camera_update_fn(api)?;
+    let room = tomb_obj(api, mode, "currentRoom").map_or(0, |p| p as usize);
+    let mut state = TOMB_PAN.with(Cell::get);
+    if state.mode != mode as usize || state.room != room || state.camera != camera as usize
+        || key_held(VK_NUMPAD5) {
+        state = TombPanState { mode: mode as usize, room, camera: camera as usize, ..TombPanState::default() };
+    }
+    let p = camp_read_vector(api, pos, keys);
+    let t = camp_read_vector(api, target, keys);
+    if !p.iter().chain(t.iter()).all(|v| v.is_finite()) { return None; }
+    let delta = std::array::from_fn::<_, 3, _>(|i| p[i] - t[i]);
+    let distance = delta.iter().map(|v| v*v).sum::<f64>().sqrt();
+    if !distance.is_finite() || !(0.001..=100000.0).contains(&distance) { return None; }
+    if !key_held(VK_NUMPAD0) && !key_held(VK_NUMPAD5) && !large_preview_visible()
+        && dt.is_finite() && dt > 0.0 {
+        let x = held_axis(VK_NUMPAD6, VK_NUMPAD4);
+        let y = held_axis(VK_NUMPAD8, VK_NUMPAD2);
+        let z = held_axis(VK_PAGE_UP, VK_PAGE_DOWN);
+        if x != 0.0 || y != 0.0 || z != 0.0 {
+            // Fixed PlaceView cameras do not use World.updateCamera for
+            // vertical travel. Move both live vectors along ground XY
+            // and world Z, without changing their orbit or authored pose.
+            unsafe { refresh(camera); }
+            let mut movement = [0.0, 0.0, z];
+            if let Some((right, forward)) = camp_ground_axes(api, camera, delta) {
+                movement[0] = x * right[0] + y * forward[0];
+                movement[1] = x * right[1] + y * forward[1];
+                let len = movement[0].hypot(movement[1]);
+                if len > 1e-8 {
+                    let scale = (x*x+y*y).sqrt()/len;
+                    movement[0] *= scale;
+                    movement[1] *= scale;
+                }
+            } else {
+                // Screen-relative fallback from the current orbit direction.
+                let h = delta[0].hypot(delta[1]);
+                if h > 1e-8 {
+                    movement[0] = (-x*delta[1]-y*delta[0])/h;
+                    movement[1] = (x*delta[0]-y*delta[1])/h;
+                }
+            }
+            let norm = (x*x+y*y+z*z).sqrt().max(1.0);
+            let rate = (distance * CAMERA_ANGULAR_RATE).clamp(0.05, 40.0) * dt.min(0.1) / norm;
+            for i in 0..3 {
+                state.pan[i] = (state.pan[i] + movement[i]*rate).clamp(-100.0, 100.0);
+            }
+            if !TOMB_PAN_LOGGED.swap(true, Ordering::Relaxed) {
+                log_line("Photo Mode: active PlaceView XYZ camera translation (Num2/4/6/8, PageUp/Down)");
+            }
+        }
+    }
+    if state.pan != [0.0; 3] {
+        let written_pos = std::array::from_fn(|i| p[i] + state.pan[i]);
+        let written_target = std::array::from_fn(|i| t[i] + state.pan[i]);
+        camp_write_vector(api, pos, keys, written_pos);
+        camp_write_vector(api, target, keys, written_target);
+        unsafe { refresh(camera); }
+        state.applied = Some(CampApplied {
+            pos: pos as usize, target: target as usize,
+            base_pos: p, base_target: t, written_pos, written_target,
+        });
+    }
+    TOMB_PAN.with(|s| s.set(state));
+    Some(())
 }
 
 struct TombLiveLight {
@@ -1046,7 +1158,6 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
     }
     let presses = TOMB_AMBIENT_PENDING.swap(0, Ordering::AcqRel);
     let mut state = TOMB_AMBIENT_STATE.with(Cell::get);
-    let mut arrow_scope = None;
     if let Some(api) = HASHLINK.get() {
         if !tomb_photo_active() {
             // Remove the real light before drawing the first normal-mode
@@ -1083,9 +1194,6 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
             } else {
                 tomb_detach_light(api);
             }
-            // Hide navigation markers only for the draw, even when the
-            // optional directional light is switched off.
-            arrow_scope = TombArrowScope::begin(api, mode);
         } else {
             tomb_detach_light(api);
             if state.direction_step != 0 { log_line("Num/: normal lighting restored on tomb exit"); }
@@ -1095,7 +1203,6 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
     }
     TOMB_AMBIENT_STATE.with(|cell| cell.set(state));
     original(game, engine);
-    drop(arrow_scope);
     TOMB_AMBIENT_RUNNING.with(|running| running.set(false));
 }
 
@@ -1114,6 +1221,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         return;
     }
 
+    restore_tomb_frame_visuals(game);
     let preview_was_active=large_preview_visible();
     restore_preview_freecam(game);
     restore_large_preview_layout(game);
@@ -1130,6 +1238,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         ));
     }
     if !desired_hidden && was_hidden {
+        TOMB_PAN.with(|s| s.set(TombPanState::default()));
         stop_held_camera_travel(game);
         reset_battle_pan(game);
         reset_fief_camera(game);
@@ -1232,6 +1341,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
             Err(err) => log_line(&format!("toggle skipped: {err}")),
         }
     }
+    apply_tomb_frame_visuals(game, dt);
 }
 
 unsafe extern "system" fn layer_element_set_visible_detour(
@@ -1538,7 +1648,10 @@ fn apply_held_camera_travel(game: *mut VDynamic) {
     }
     let zoom = held_axis(VK_NUMPAD_ADD, VK_NUMPAD_SUBTRACT);
     write_number_field(api, world, h.zoom_travelling_speed, if zoom == 0.0 { 0.0 } else { zoom * camera_zoom_travel_rate(api, world) });
-    if ORIGINAL_BATTLE_PAN.load(Ordering::Acquire) != 0 && active_battle(api, game).is_some() {
+    if active_tomb(api, game).is_some()
+        || (ORIGINAL_BATTLE_PAN.load(Ordering::Acquire) != 0 && active_battle(api, game).is_some()) {
+        // Tomb PlaceView has its own persistent XYZ offset; avoid duplicate
+        // motion through the legacy World.cameraTravelling fields.
         write_number_field(api, travel, h.dx, 0.0);
         write_number_field(api, travel, h.dy, 0.0);
         return;
