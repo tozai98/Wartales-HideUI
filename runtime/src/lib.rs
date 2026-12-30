@@ -49,7 +49,7 @@ const VK_F7: u32 = 0x76;
 const VK_F6: u32 = 0x75;
 const LARGE_PREVIEW_HOTKEY_ID: i32 = 0x5757;
 const TOMB_AMBIENT_HOTKEY_ID: i32 = 0x5758;
-const VK_F9: u32 = 0x78;
+const VK_NUMPAD_DIVIDE: u32 = 0x6F;
 // 0 = no request, 1 = portrait (F6), 2 = wide (F7).
 static LARGE_PREVIEW_PENDING: AtomicUsize = AtomicUsize::new(0);
 const VK_F8: u32 = 0x77;
@@ -506,7 +506,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa December 30 dim tomb ambient lighting (F6/F7/F8/F9/F10)");
+    log_line("worker thread started | Photo Mode Fardensa December 30 dim tomb ambient lighting (F6/F7/F8/F10, Num/)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -538,10 +538,10 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
         null_mut(), LARGE_PREVIEW_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_F6,
     ) != 0;
     log_line(if large_preview_hotkey_ok { "registered F6 portrait character viewer" } else { "could not register F6 portrait character viewer" });
-    let tomb_ambient_ok = hotkey.virtual_key != VK_F9 && RegisterHotKey(
-        null_mut(), TOMB_AMBIENT_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_F9,
+    let tomb_ambient_ok = hotkey.virtual_key != VK_NUMPAD_DIVIDE && RegisterHotKey(
+        null_mut(), TOMB_AMBIENT_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_NUMPAD_DIVIDE,
     ) != 0;
-    log_line(if tomb_ambient_ok { "registered F9 tomb ambient lighting toggle" } else { "could not register F9 tomb ambient lighting toggle" });
+    log_line(if tomb_ambient_ok { "registered Num/ tomb ambient lighting toggle" } else { "could not register Num/ tomb ambient lighting toggle" });
     match resolve_hashlink() {
         Ok(api) => {
             let _ = hashes(api);
@@ -559,7 +559,7 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                 || pid != GetCurrentProcessId() { continue; }
             match resolve_hashlink().and_then(ensure_tomb_ambient_render_detour) {
                 Ok(()) => { TOMB_AMBIENT_PENDING.fetch_xor(true, Ordering::AcqRel); }
-                Err(err) => log_line(&format!("F9 tomb ambient unavailable: {err}")),
+                Err(err) => log_line(&format!("Num/ tomb ambient unavailable: {err}")),
             }
             continue;
         }
@@ -720,15 +720,15 @@ fn ensure_tomb_ambient_render_detour(api: &HashLinkApi) -> Result<(), String> {
         find_method_site_from_metadata(&rt, "haxe.ds.ObjectMap", "get"),
     ) {
         let _ = TOMB_DEFAULT_ENV_LOOKUP.set((key as usize, get.start));
-        log_line("F9: engine default environment cache lookup resolved");
+        log_line("Num/: engine default environment cache lookup resolved");
     } else {
-        log_line("F9: default environment cache lookup unavailable; will use existing world environment");
+        log_line("Num/: default environment cache lookup unavailable; will use existing world environment");
     }
     let site = find_method_site_from_metadata(&rt, "Game", "render")
         .ok_or_else(|| "Game.render not found".to_string())?;
     install_checked_map_detour(site.start, tomb_ambient_render_detour as *const c_void,
         &ORIGINAL_TOMB_AMBIENT_RENDER)?;
-    log_line("F9: installed isolated tomb ambient Game.render hook");
+    log_line("Num/: installed isolated tomb ambient Game.render hook");
     Ok(())
 }
 
@@ -881,8 +881,8 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
         if !state.enabled && !toggle { return None; }
         let api = HASHLINK.get()?;
         let Some((mode, tomb)) = active_tomb(api, game) else {
-            if state.enabled { log_line("F9: normal lighting restored on tomb exit"); }
-            if toggle { log_line("F9: ignored outside a tomb"); }
+            if state.enabled { log_line("Num/: normal lighting restored on tomb exit"); }
+            if toggle { log_line("Num/: ignored outside a tomb"); }
             state = TombAmbientState::EMPTY;
             return None;
         };
@@ -892,14 +892,14 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
         if toggle {
             state.enabled = !state.enabled;
             state.reported_failure = false;
-            log_line(if state.enabled { "F9: tomb ambient lighting enabled" } else { "F9: tomb ambient lighting disabled" });
+            log_line(if state.enabled { "Num/: tomb ambient lighting enabled" } else { "Num/: tomb ambient lighting disabled" });
         }
         if !state.enabled { return None; }
         let result = tomb_pbr_renderer(api, mode)
             .and_then(|renderer| TombAmbientScope::begin(api, game, engine, renderer));
         let Some((scope, source)) = result else {
             if !state.reported_failure {
-                log_line("F9: no compatible PBR environment yet; waiting for scene");
+                log_line("Num/: no compatible PBR environment yet; waiting for scene");
                 state.reported_failure = true;
             }
             return None;
@@ -907,7 +907,7 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
         let renderer = *scope.renderer_root as usize;
         let donor = scope.donor as usize;
         if state.last_renderer != renderer || state.last_env != donor || state.reported_failure {
-            log_line(&format!("F9: global ambient applied using {source}, power {:.2} (was {:.2})",
+            log_line(&format!("Num/: global ambient applied using {source}, power {:.2} (was {:.2})",
                 TOMB_AMBIENT_POWER, scope.old_power));
         }
         state.last_renderer = renderer;
