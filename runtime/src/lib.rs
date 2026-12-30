@@ -506,7 +506,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa December 30 Photo Mode only directional tomb light, 45-degree rotation and dynamic shadows (F6/F7/F8/F10, Num/)");
+    log_line("worker thread started | Photo Mode Fardensa December 30 tomb exit arrows hidden; Photo Mode only directional light and dynamic shadows (F6/F7/F8/F10, Num/)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -632,6 +632,11 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                         }
                         if let Err(err) = ensure_title_update_detour(api) {
                             log_line(&format!("title update hook failed: {err}"));
+                        }
+                        // Hide tomb arrows independently of the Num/ light.
+                        // Install the shared render hook on Photo Mode entry.
+                        if let Err(err) = ensure_tomb_render_hook(api) {
+                            log_line(&format!("tomb visual render hook failed: {err}"));
                         }
                         if let Err(err) = ensure_pitch_input_detour(api) {
                             log_line(&format!("extended pitch hook failed: {err}"));
@@ -820,19 +825,28 @@ thread_local! {
     static TOMB_DIR_LIGHT: Cell<*mut TombLiveLight> = const { Cell::new(null_mut()) };
 }
 fn ensure_tomb_ambient_render_detour(api: &HashLinkApi) -> Result<(), String> {
+    // The render hook can already be installed for arrow hiding, but
+    // resolve the optional directional-light APIs only when Num/ is used.
+    if TOMB_DIR_API.get().is_none() {
+        let rt = find_runtime_context(api)?;
+        let native = resolve_tomb_dir_api(api, &rt)
+            .ok_or_else(|| "native directional light/shadow APIs unavailable; no lighting changes applied".to_string())?;
+        let _ = TOMB_DIR_API.set(native);
+        log_line("Num/: directional light/shadow APIs resolved");
+    }
+    ensure_tomb_render_hook(api)
+}
+fn ensure_tomb_render_hook(api: &HashLinkApi) -> Result<(), String> {
     if ORIGINAL_TOMB_AMBIENT_RENDER.load(Ordering::Acquire) != 0 { return Ok(()); }
     if preview_gc_root_fns().is_none() {
         return Err("required HashLink GC exports unavailable".to_string());
     }
     let rt = find_runtime_context(api)?;
-    let native = resolve_tomb_dir_api(api, &rt)
-        .ok_or_else(|| "native directional light/shadow APIs unavailable; no lighting changes applied".to_string())?;
-    let _ = TOMB_DIR_API.set(native);
     let site = find_method_site_from_metadata(&rt, "Game", "render")
         .ok_or_else(|| "Game.render not found".to_string())?;
     install_checked_map_detour(site.start, tomb_ambient_render_detour as *const c_void,
         &ORIGINAL_TOMB_AMBIENT_RENDER)?;
-    log_line("Num/: installed Photo Mode only directional light with dynamic shadows; ambient untouched");
+    log_line("Photo Mode: installed tomb render hook (arrows and optional directional light)");
     Ok(())
 }
 fn tomb_obj(api: &HashLinkApi, obj: *mut VDynamic, name: &str) -> Option<*mut VDynamic> {
@@ -877,6 +891,50 @@ impl Drop for TombLightRoot {
         unsafe { (self.remove)((&mut *self.slot as *mut *mut c_void).cast()); }
     }
 }
+// world.Ruins.init loads exactly four arrow models into its own
+// Array<Object>. world.Ruins.update also reads their visibility bit for
+// cursor-light intensity. Hide ONLY the currently visible arrow roots
+// during Game.render and restore that bit before simulation resumes.
+// Reuse the native GC roots so a scene change during render cannot leave
+// a stale object address to restore.
+static TOMB_ARROWS_LOGGED: AtomicBool = AtomicBool::new(false);
+struct TombArrowScope {
+    api: &'static HashLinkApi,
+    hidden: Vec<TombLightRoot>,
+}
+impl TombArrowScope {
+    fn begin(api: &'static HashLinkApi, mode: *mut VDynamic) -> Option<Self> {
+        if !tomb_is_type(mode, "world.Ruins") { return None; }
+        let arrows = battle_visual_array(api, mode, "arrows");
+        // The current game creates four. If the structure changes in an
+        // update, fail closed instead of masking an unexpected array.
+        if arrows.is_empty() || arrows.len() > 4 { return None; }
+        let mut scope = Self { api, hidden: Vec::with_capacity(arrows.len()) };
+        for arrow in arrows {
+            if !tomb_is_type(arrow, "h3d.scene.Object") { continue; }
+            if preview_int(api, arrow, "flags").is_none_or(|flags| flags & 2 == 0) { continue; }
+            let Some(root) = TombLightRoot::new(arrow) else { continue; };
+            if set_slot_model_visible(api, arrow, false) {
+                scope.hidden.push(root);
+            }
+        }
+        if scope.hidden.is_empty() { return None; }
+        if !TOMB_ARROWS_LOGGED.swap(true, Ordering::Relaxed) {
+            log_line(&format!("Photo Mode: hid {} tomb exit arrow model(s) for render", scope.hidden.len()));
+        }
+        Some(scope)
+    }
+}
+impl Drop for TombArrowScope {
+    fn drop(&mut self) {
+        for root in &self.hidden {
+            // Set only the original visible bit; other engine flags may
+            // have changed as part of normal rendering.
+            set_slot_model_visible(self.api, root.ptr(), true);
+        }
+    }
+}
+
 struct TombLiveLight {
     root: TombLightRoot,
     scene: usize,
@@ -988,6 +1046,7 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
     }
     let presses = TOMB_AMBIENT_PENDING.swap(0, Ordering::AcqRel);
     let mut state = TOMB_AMBIENT_STATE.with(Cell::get);
+    let mut arrow_scope = None;
     if let Some(api) = HASHLINK.get() {
         if !tomb_photo_active() {
             // Remove the real light before drawing the first normal-mode
@@ -1024,6 +1083,9 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
             } else {
                 tomb_detach_light(api);
             }
+            // Hide navigation markers only for the draw, even when the
+            // optional directional light is switched off.
+            arrow_scope = TombArrowScope::begin(api, mode);
         } else {
             tomb_detach_light(api);
             if state.direction_step != 0 { log_line("Num/: normal lighting restored on tomb exit"); }
@@ -1033,6 +1095,7 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
     }
     TOMB_AMBIENT_STATE.with(|cell| cell.set(state));
     original(game, engine);
+    drop(arrow_scope);
     TOMB_AMBIENT_RUNNING.with(|running| running.set(false));
 }
 
