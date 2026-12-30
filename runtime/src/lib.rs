@@ -506,7 +506,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa December 30 directional tomb light and dynamic shadows (F6/F7/F8/F10, Num/)");
+    log_line("worker thread started | Photo Mode Fardensa December 30 directional tomb light, 45-degree rotation and dynamic shadows (F6/F7/F8/F10, Num/)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -541,7 +541,7 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
     let tomb_ambient_ok = hotkey.virtual_key != VK_NUMPAD_DIVIDE && RegisterHotKey(
         null_mut(), TOMB_AMBIENT_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_NUMPAD_DIVIDE,
     ) != 0;
-    log_line(if tomb_ambient_ok { "registered Num/ directional tomb light toggle" } else { "could not register Num/ directional tomb light toggle" });
+    log_line(if tomb_ambient_ok { "registered Num/ directional tomb light 8-direction cycle" } else { "could not register Num/ directional tomb light cycle" });
     match resolve_hashlink() {
         Ok(api) => {
             let _ = hashes(api);
@@ -558,7 +558,7 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
             if window.is_null() || GetWindowThreadProcessId(window, &mut pid) == 0
                 || pid != GetCurrentProcessId() { continue; }
             match resolve_hashlink().and_then(ensure_tomb_ambient_render_detour) {
-                Ok(()) => { TOMB_AMBIENT_PENDING.fetch_xor(true, Ordering::AcqRel); }
+                Ok(()) => { let _ = TOMB_AMBIENT_PENDING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| Some((pending + 1) % TOMB_LIGHT_CYCLE)); }
                 Err(err) => log_line(&format!("Num/ directional tomb light unavailable: {err}")),
             }
             continue;
@@ -687,7 +687,10 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
 // shadows. No changes to Environment, renderer indirect flags or cursor.
 const TOMB_DIR_POWER: f64 = 0.91;
 const TOMB_SHADOW_SIZE: i32 = 2048;
-static TOMB_AMBIENT_PENDING: AtomicBool = AtomicBool::new(false);
+// Off plus eight 45-degree directions. Queue all presses modulo the cycle
+// rather than using a boolean (which would cancel every second press).
+const TOMB_LIGHT_CYCLE: usize = 9;
+static TOMB_AMBIENT_PENDING: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_TOMB_AMBIENT_RENDER: AtomicIsize = AtomicIsize::new(0);
 type TombGameRenderFn = unsafe extern "system" fn(*mut VDynamic, *mut VDynamic);
 type TombAllocObj = unsafe extern "C" fn(*mut HlType) -> *mut VDynamic;
@@ -798,11 +801,11 @@ fn resolve_tomb_dir_api(api: &HashLinkApi, rt: &RuntimeContext) -> Option<TombDi
 #[derive(Clone, Copy)]
 struct TombAmbientState {
     tomb: usize,
-    enabled: bool,
+    direction_step: usize, // 0 = off; 1..=8 = azimuth offsets 0..315°
     reported_failure: bool,
 }
 impl TombAmbientState {
-    const EMPTY: Self = Self { tomb: 0, enabled: false, reported_failure: false };
+    const EMPTY: Self = Self { tomb: 0, direction_step: 0, reported_failure: false };
 }
 thread_local! {
     static TOMB_AMBIENT_STATE: Cell<TombAmbientState> = const { Cell::new(TombAmbientState::EMPTY) };
@@ -867,6 +870,7 @@ impl Drop for TombLightRoot {
 struct TombLiveLight {
     root: TombLightRoot,
     scene: usize,
+    direction_step: usize,
 }
 fn tomb_detach_light(api: &HashLinkApi) {
     let p = TOMB_DIR_LIGHT.with(|cell| cell.replace(null_mut()));
@@ -893,10 +897,20 @@ fn tomb_set_float(api: &HashLinkApi, obj: *mut VDynamic, name: &str, value: f64)
     write_number_field(api, obj, hash(api, name), value);
     Some(())
 }
-fn tomb_create_light(api: &HashLinkApi, scene: *mut VDynamic) -> Option<TombLiveLight> {
+// Keep the editor light's pitch/roll and rotate only its Z (vertical)
+// azimuth. Native Object.setRotation updates the transform and the
+// dynamic shadow map on the next render pass.
+fn tomb_rotate_light(light: *mut VDynamic, direction_step: usize) -> Option<()> {
+    if !(1..TOMB_LIGHT_CYCLE).contains(&direction_step) { return None; }
+    let native = TOMB_DIR_API.get()?;
+    let rotate: TombDirRotate = unsafe { std::mem::transmute(native.rotate) };
+    let azimuth = -151.8_f64 + 45.0 * (direction_step - 1) as f64;
+    unsafe { rotate(light, 20.1_f64.to_radians(), 32.5_f64.to_radians(), azimuth.to_radians()); }
+    Some(())
+}
+fn tomb_create_light(api: &HashLinkApi, scene: *mut VDynamic, direction_step: usize) -> Option<TombLiveLight> {
     let native = TOMB_DIR_API.get()?;
     let ctor: TombDirCtor = unsafe { std::mem::transmute(native.ctor) };
-    let rotate: TombDirRotate = unsafe { std::mem::transmute(native.rotate) };
     let attach: TombAddChild = unsafe { std::mem::transmute(native.attach) };
     let mode: TombShadowMode = unsafe { std::mem::transmute(native.shadow_mode) };
     let enable: TombShadowEnabled = unsafe { std::mem::transmute(native.shadow_enable) };
@@ -910,11 +924,8 @@ fn tomb_create_light(api: &HashLinkApi, scene: *mut VDynamic) -> Option<TombLive
     let shadows = tomb_obj(api, light, "shadows")?;
     if !tomb_is_type(shadows, "h3d.pass.DirShadowMap") { return None; }
     tomb_set_float(api, light, "power", TOMB_DIR_POWER)?;
-    unsafe {
-        // Editor-light transform from the provided Ruins.l3d.
-        rotate(light, 20.1_f64.to_radians(), 32.5_f64.to_radians(), (-151.8_f64).to_radians());
-        size(shadows, TOMB_SHADOW_SIZE);
-    }
+    tomb_rotate_light(light, direction_step)?;
+    unsafe { size(shadows, TOMB_SHADOW_SIZE); }
     // Native PCF sampling, matching the game's own light prefab path.
     tomb_set_int(api, shadows, "samplingKind", 2)?;
     tomb_set_float(api, shadows, "pcfScale", 1.5)?;
@@ -933,18 +944,22 @@ fn tomb_create_light(api: &HashLinkApi, scene: *mut VDynamic) -> Option<TombLive
     }
     log_line(&format!("Num/: native directional editor light enabled, power {:.2}, dynamic PCF {} (no ambient override)",
         TOMB_DIR_POWER, TOMB_SHADOW_SIZE));
-    Some(TombLiveLight { root, scene: scene as usize })
+    Some(TombLiveLight { root, scene: scene as usize, direction_step })
 }
-fn tomb_ensure_light(api: &HashLinkApi, scene: *mut VDynamic) -> bool {
+fn tomb_ensure_light(api: &HashLinkApi, scene: *mut VDynamic, direction_step: usize) -> bool {
     let p = TOMB_DIR_LIGHT.with(Cell::get);
     if !p.is_null() {
-        let live = unsafe { &*p };
+        let live = unsafe { &mut *p };
         if live.scene == scene as usize && tomb_obj(api, live.root.ptr(), "parent") == Some(scene) {
+            if live.direction_step != direction_step {
+                if tomb_rotate_light(live.root.ptr(), direction_step).is_none() { return false; }
+                live.direction_step = direction_step;
+            }
             return true;
         }
         tomb_detach_light(api);
     }
-    match tomb_create_light(api, scene) {
+    match tomb_create_light(api, scene, direction_step) {
         Some(live) => {
             TOMB_DIR_LIGHT.with(|cell| cell.set(Box::into_raw(Box::new(live))));
             true
@@ -961,7 +976,7 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
         original(game, engine);
         return;
     }
-    let toggle = TOMB_AMBIENT_PENDING.swap(false, Ordering::AcqRel);
+    let presses = TOMB_AMBIENT_PENDING.swap(0, Ordering::AcqRel);
     let mut state = TOMB_AMBIENT_STATE.with(Cell::get);
     if let Some(api) = HASHLINK.get() {
         if let Some((mode, tomb)) = active_tomb(api, game) {
@@ -969,14 +984,19 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
                 tomb_detach_light(api);
                 state = TombAmbientState { tomb: tomb as usize, ..TombAmbientState::EMPTY };
             }
-            if toggle {
-                state.enabled = !state.enabled;
+            if presses != 0 {
+                state.direction_step = (state.direction_step + presses) % TOMB_LIGHT_CYCLE;
                 state.reported_failure = false;
-                log_line(if state.enabled { "Num/: directional tomb light requested" } else { "Num/: directional tomb light disabled" });
+                if state.direction_step == 0 {
+                    log_line("Num/: directional tomb light disabled");
+                } else {
+                    log_line(&format!("Num/: directional tomb light {}/8 ({} degrees from original)",
+                        state.direction_step, (state.direction_step - 1) * 45));
+                }
             }
-            if state.enabled {
+            if state.direction_step != 0 {
                 if let Some(scene) = tomb_light_scene(api, mode) {
-                    if !state.reported_failure && !tomb_ensure_light(api, scene) {
+                    if !state.reported_failure && !tomb_ensure_light(api, scene, state.direction_step) {
                         tomb_detach_light(api);
                         state.reported_failure = true;
                         log_line("Num/: could not create shadow-casting light; original lighting unchanged");
@@ -989,8 +1009,8 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
             }
         } else {
             tomb_detach_light(api);
-            if state.enabled { log_line("Num/: normal lighting restored on tomb exit"); }
-            if toggle { log_line("Num/: ignored outside a tomb"); }
+            if state.direction_step != 0 { log_line("Num/: normal lighting restored on tomb exit"); }
+            if presses != 0 { log_line("Num/: ignored outside a tomb"); }
             state = TombAmbientState::EMPTY;
         }
     }
