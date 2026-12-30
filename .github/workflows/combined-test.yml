@@ -18,6 +18,20 @@ jobs:
           $errors = $null
           $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'combined/Wartales-Combined-Test.ps1').Path, [ref]$tokens, [ref]$errors)
           if ($errors.Count -gt 0) { $errors | Out-String | Write-Error; exit 1 }
+      - name: Test Septelle installer on a synthetic PAK
+        shell: powershell
+        run: |
+          python combined/test-septelle.py
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture failed' }
+          $source = Get-Content -Raw combined/Wartales-Combined-Test.ps1
+          $code = ($source -split "Add-Type -TypeDefinition @'")[1] -split "'@"
+          Add-Type -TypeDefinition $code[0]
+          $sample = (Resolve-Path sample.pak).Path
+          [SeptellePak]::Patch($sample)
+          if ((Get-FileHash $sample).Hash -ne (Get-FileHash expected.pak).Hash) { throw 'Wrong PAK output' }
+          $blocked = $false
+          try { [SeptellePak]::Patch($sample) } catch { $blocked = $true }
+          if (-not $blocked) { throw 'Duplicate patch accepted' }
       - run: cargo +stable build --release --locked -p wartales-hideui-proxy-dinput8
       - name: Package separate combined test
         shell: pwsh

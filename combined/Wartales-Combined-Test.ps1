@@ -24,78 +24,124 @@ function Replace-Block([byte[]]$data, [int]$start, [int]$oldLength, [byte[]]$rep
     [Array]::Copy($data, ($start + $oldLength), $result, ($start + $replacement.Length), ($data.Length - $start - $oldLength))
     return ,$result
 }
-# Dedicated cut-only inventory and search label; offsets refer to verified DevMenu v0.18 output.
-function Apply-CutDeltas([byte[]]$data) {
-    $patches = @(
-        @{ Offset = 11884531; Before = 'Mw=='; After = 'Nw==' }
-        @{ Offset = 11884533; Before = 'GQ=='; After = 'OA==' }
-        @{ Offset = 11884627; Before = ''; After = 'Bw0NDg==' }
-        @{ Offset = 11884630; Before = ''; After = 'AQsBGTPAADyiCw==' }
-        @{ Offset = 11884764; Before = 'LA=='; After = 'OQ==' }
-        @{ Offset = 11884766; Before = ''; After = 'Mw==' }
-        @{ Offset = 11884950; Before = 'LQ=='; After = 'Ow==' }
-        @{ Offset = 11885036; Before = ''; After = 'OQ8zEC0zDSYQDA0kEcAAb+oaD4C2EBE=' }
-        @{ Offset = 11885037; Before = ''; After = 'DwsoFW9HFSYUFQtHFCYSDApHEiYQEg8aD8AAZyoUEC0=' }
-        @{ Offset = 11885048; Before = 'IQ=='; After = 'Lw==' }
-        @{ Offset = 11885116; Before = 'MQ=='; After = 'Pw==' }
-        @{ Offset = 11886096; Before = ''; After = 'LTMOBTbAAVlCGTRDNgU2wABBVhk1QzYaNEY0NQU2wAEkChk1QzYaNEY0NQU2wACYvxk1QzYaNEY0NSQ1wAA4txoQRjQ1OgE=' }
-        @{ Offset = 11887947; Before = ''; After = 'Cg==' }
-        @{ Offset = 11887965; Before = 'Yg=='; After = 'Pl4=' }
-        @{ Offset = 11888196; Before = ''; After = 'Pg==' }
-        @{ Offset = 11888622; Before = 'GkY='; After = 'HEg=' }
-        @{ Offset = 11888626; Before = 'HkY='; After = 'IEg=' }
-        @{ Offset = 11888630; Before = 'OEY='; After = 'Okg=' }
-        @{ Offset = 11888634; Before = 'Xw=='; After = 'YQ==' }
-        @{ Offset = 11888636; Before = 'hw=='; After = 'lw==' }
-        @{ Offset = 11888639; Before = 'Yw=='; After = 'ZQ==' }
-        @{ Offset = 11888641; Before = 'hw=='; After = 'lw==' }
-        @{ Offset = 11888644; Before = 'eQ=='; After = '' }
-        @{ Offset = 11888646; Before = 'hw=='; After = 'iYCX' }
-        @{ Offset = 11888650; Before = 'lQ=='; After = 'pQ==' }
-        @{ Offset = 11888652; Before = 'BQ=='; After = 'JA==' }
-        @{ Offset = 11888656; Before = 'mg=='; After = 'qg==' }
-        @{ Offset = 11888658; Before = 'BQ=='; After = 'JA==' }
-        @{ Offset = 11888662; Before = 'rg=='; After = 'vg==' }
-        @{ Offset = 11888664; Before = ''; After = 'ZICngMmA0ICngNyBA4CngQ2BFICngSCBNoCngUCBR4CngVqBZICngXCBtICngXuBkYCngZ2BtICngaqBtICngcOB3oCngd2B3oCnge2CCICnggeCCICnghSDJICngiGCn4Cngi+CO4CngkiC' }
-        @{ Offset = 11888667; Before = 'gLmAwICngMyA84CngP2BBICngRCBJoCngTCBN4CngUqBVICngWCBlYCngWuBcoCngX6BlYCngYuBlYCngaSBv4Cngb6Bv4Cngc6B6YCngeiB6YCngfWDBQ=='; After = 'gmGCbQ==' }
-        @{ Offset = 11888758; Before = 'Ag=='; After = 'eg==' }
-        @{ Offset = 11888760; Before = 'gA=='; After = 'hg==' }
-        @{ Offset = 11888764; Before = 'EA=='; After = 'kw==' }
-        @{ Offset = 11888766; Before = 'HA=='; After = 'nw==' }
-        @{ Offset = 11888770; Before = 'KYI1'; After = 'q4Mk' }
-        @{ Offset = 11888776; Before = 'Qg=='; After = 'uQ==' }
-        @{ Offset = 11888778; Before = 'Tg=='; After = 'yg==' }
-        @{ Offset = 11888782; Before = 'Ww=='; After = '1w==' }
-        @{ Offset = 11888784; Before = 'Zw=='; After = '6A==' }
-        @{ Offset = 11888788; Before = 'dIKA'; After = '9YMG' }
-        @{ Offset = 11888793; Before = 'gow='; After = '' }
-        @{ Offset = 11888796; Before = 'BYCngpqCq4CngriCyYCngtaC54CngvQ='; After = 'Ew==' }
-        @{ Offset = 11888820; Before = 'BQ=='; After = 'JA==' }
-    )
-    $stream = New-Object IO.MemoryStream
-    try {
-        $cursor = 0
-        foreach ($patch in $patches) {
-            $offset = [int]$patch.Offset
-            [byte[]]$before = [Convert]::FromBase64String($patch.Before)
-            [byte[]]$after = [Convert]::FromBase64String($patch.After)
-            if ($offset -lt $cursor -or ($offset + $before.Length) -gt $data.Length) { throw 'Invalid hidden inventory patch range.' }
-            for ($i = 0; $i -lt $before.Length; $i++) {
-                if ($data[$offset + $i] -ne $before[$i]) { throw ('Unexpected hidden inventory byte at 0x{0:X}' -f ($offset + $i)) }
-            }
-            $stream.Write($data, $cursor, ($offset - $cursor))
-            $stream.Write($after, 0, $after.Length)
-            $cursor = $offset + $before.Length
+if (-not ('SeptellePak' -as [type])) {
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+using System.Text.RegularExpressions;
+
+public static class SeptellePak {
+    static readonly Encoding Latin = Encoding.GetEncoding(28591);
+    const string World = "content/regions/Worldwide/POI/RegionWorldwide.prefab";
+    const string Tiltren = "content/regions/Alazar_Aneding/POI/";
+    static readonly string[] Layers = {
+        "LayerUncoArmor","LayerUncoGuard","LayerUncoDexterity","LayerUncoStrength","LayerUncoCritical",
+        "LayerRareArmor","LayerRareGuard","LayerRareDexterity","LayerRareStrength","LayerRareCritical"
+    };
+    public const string Start = "if(!vars.crimePath1Started&&!world.pathCrime1Started&&!world.pathCrime1Accepted&&!world.pathCrime1Ended){world.pathCrime1Started=true;startMissionPlace(Dialog.CrimePath1MissionDesc1,Place.BorderGosenberg);vars.crimePath1Started=true;}";
+    public static string PatchWorld(string s) {
+        string anchor = "/*if (hasPathCrime(3) && !vars.crimePath1Started)";
+        int i = s.IndexOf(anchor,StringComparison.Ordinal);
+        if(i<0 || i!=s.LastIndexOf(anchor,StringComparison.Ordinal)) throw new Exception("Old Crime Path start block missing or ambiguous.");
+        int end = s.IndexOf("*/",i,StringComparison.Ordinal);
+        if(end<0 || end-i>340) throw new Exception("Unexpected Crime Path block.");
+        int len = end+2-i;
+        string original = Regex.Replace(s.Substring(i,len),@"\s+","");
+        if(original!="/*if(hasPathCrime(3)&&!vars.crimePath1Started){world.pathCrime1Started=true;notify(//Dialog.CrimePath1Started);startMissionPlace(Dialog.CrimePath1MissionDesc1,Place.BorderGosenberg);vars.crimePath1Started=true;}*/" || Start.Length>len)
+            throw new Exception("Unsupported Crime Path start script.");
+        return s.Remove(i,len).Insert(i,Start.PadRight(len));
+    }
+    public static string PatchItems(string s) {
+        foreach(string id in Layers) {
+            var idRegex = new Regex("\"id\"\\s*:\\s*\""+id+"\"");
+            var hits = idRegex.Matches(s);
+            if(hits.Count!=1) throw new Exception("Missing or duplicate layer "+id);
+            int i = hits[0].Index;
+            int next = Regex.Match(s.Substring(i+hits[0].Length),"\"id\"\\s*:").Index;
+            string row = s.Substring(i,Math.Min(4096,next+hits[0].Length));
+            var flag = Regex.Matches(row,"\"hideInCheatMenu\"\\s*:\\s+true\\b");
+            if(flag.Count!=1 || !Regex.IsMatch(row,"\"type\"\\s*:\\s*\"ArmorLayer\""))
+                throw new Exception("Unexpected layer data for "+id);
+            int pos=i+flag[0].Index+flag[0].Length-5;
+            s=s.Remove(pos,5).Insert(pos,"false");
         }
-        $stream.Write($data, $cursor, ($data.Length - $cursor))
-        return ,$stream.ToArray()
-    } finally { $stream.Dispose() }
+        return s;
+    }
+    class Entry { public long Offset, Check; public int Size; public uint Adler; }
+    static void ReadNode(BinaryReader r,string parent,Dictionary<string,Entry> files,int depth,long limit) {
+        if(depth>32 || r.BaseStream.Position>=limit) throw new Exception("Invalid archive tree.");
+        string name=Encoding.UTF8.GetString(r.ReadBytes(r.ReadByte()));
+        string path=parent.Length==0?name:parent+"/"+name;
+        int kind=r.ReadByte();
+        if(kind==1) {
+            int count=r.ReadInt32();
+            if(count<0 || count>100000) throw new Exception("Bad directory size.");
+            for(int i=0;i<count;i++) ReadNode(r,path,files,depth+1,limit);
+        } else if(kind==0) {
+            var e=new Entry(); e.Offset=limit+r.ReadUInt32(); e.Size=r.ReadInt32();
+            e.Check=r.BaseStream.Position; e.Adler=r.ReadUInt32();
+            if(e.Size<0 || e.Offset+e.Size>r.BaseStream.Length) throw new Exception("Invalid PAK entry.");
+            files.Add(path,e);
+        } else throw new Exception("Unsupported PAK entry format.");
+    }
+    static uint Adler(byte[] b) {
+        uint a=1,c=0;
+        for(int i=0;i<b.Length;i++){a=(a+b[i])%65521;c=(c+a)%65521;}
+        return (c<<16)|a;
+    }
+    static string Read(BinaryReader r,Entry e,string path) {
+        if(e.Size>64000000) throw new Exception("Unexpected file size for "+path);
+        r.BaseStream.Position=e.Offset;
+        byte[] b=r.ReadBytes(e.Size);
+        if(b.Length!=e.Size || Adler(b)!=e.Adler) throw new Exception("Checksum mismatch for "+path);
+        return Latin.GetString(b);
+    }
+    static void Replace(BinaryReader r,Entry e,string data,string path) {
+        byte[] b=Latin.GetBytes(data);
+        if(b.Length!=e.Size) throw new Exception("Size mismatch for "+path);
+        e.Adler=Adler(b);
+        Stream f=r.BaseStream; f.Position=e.Offset; f.Write(b,0,b.Length);
+        f.Position=e.Check; f.Write(BitConverter.GetBytes(e.Adler),0,4); f.Flush();
+        if(Read(r,e,path)!=data) throw new Exception("Write verification failed for "+path);
+    }
+    static void Require(string s,params string[] tokens) {
+        foreach(string t in tokens) if(!s.Contains(t)) throw new Exception("Missing Septelle dependency: "+t);
+    }
+    // Called only on a temporary copy. All offsets are read from this archive.
+    public static void Patch(string file) {
+        using(var r=new BinaryReader(File.Open(file,FileMode.Open,FileAccess.ReadWrite,FileShare.None))) {
+            if(r.ReadUInt32()!=0x004b4150) throw new Exception("Unsupported res.pak header.");
+            long limit=r.ReadUInt32();
+            if(limit<20 || limit>16000000 || limit+r.ReadUInt32()!=r.BaseStream.Length) throw new Exception("Unsupported res.pak length.");
+            var files=new Dictionary<string,Entry>();
+            ReadNode(r,"",files,0,limit);
+            if(r.BaseStream.Position!=limit-4 || Latin.GetString(r.ReadBytes(4))!="DATA") throw new Exception("Invalid PAK index.");
+            Func<string,string> get = path => Read(r,files[path],path);
+            string w=get(World), d=get("data.cdb");
+            Require(w,"WorldwidePathManager","CrimePath1MissionDesc1","CrimePath1MissionDesc2","CrimePath1MissionDesc3","CrimePath1MissionDesc4","CrimePath1NotifLieutenant","S1CrimePath1LieutenantLeader","world.pathCrime1GuardCounter");
+            Require(get("content/script/World.hx"),"pathCrime1Started","pathCrime1Accepted","pathCrime1Ended","pathCrime1GuardCounter");
+            Require(get(Tiltren+"GosenbergBorderPost.l3d"),"S1GosenbergBorderPostBandit1","S1GosenbergBorderPostBandit2","PathCrimeM1","removeAccompany","goalDone","S1PrisonCriminalDaughter1");
+            Require(get(Tiltren+"Prison.l3d"),"S1PrisonCriminalDaughter1","onRecruit","onAccompanyFightEvent","pathCrime1GuardCounter","S1CriminalPath1Leader");
+            Require(get(Tiltren+"Region.prefab"),"S1PeraultLieutenantGroup","S1CrimePath1LieutenantLeader","S1CriminalPath1Leader","world.pathCrime1Ended","onEndFight","BorderGosenberg");
+            Require(get("content/systemic/npcs.prefab"),"PatrolGuardLeader","MilitiaGuardLeader");
+            Require(d,"CrimePath1NotifLieutenant","PathCrimeM1","RecipeOilProcPoison1","OilProcPoison1");
+            string newWorld=PatchWorld(w), newItems=PatchItems(d);
+            Replace(r,files[World],newWorld,World);
+            Replace(r,files["data.cdb"],newItems,"data.cdb");
+        }
+    }
+}
+'@
 }
 try {
     if (-not (Test-Path -LiteralPath $base -PathType Leaf)) { throw 'Copy these files into the Wartales installation folder containing hlboot.dat.' }
     $currentHash = (Get-FileHash -LiteralPath $base -Algorithm SHA256).Hash
     if ($currentHash -notin @($originalHash,$checkboxHash,$existingHash,$combinedCheckboxHash,$combinedExistingHash,$test1CheckboxHash,$test1ExistingHash)) { throw 'Unsupported game build or another bytecode mod is installed. No files changed. If you have just updated Wartales, verify game files through Steam before retrying.' }
-    Write-Host 'Wartales - Photomode #68 + DevMenu v0.18 (Combined Test 2)'
+    Write-Host 'Wartales - Photomode #68 + DevMenu v0.18 (Combined Test 3)'
+    Write-Host 'Options 1 and 2 enable Septelle on world initialization and add ten armour layers to Ctrl+I.'
+    Write-Host 'Options 3 to 5 restore the Test 3 resource backup when present. Saves are not rolled back.'
     Write-Host '1 - Install combined test (new-game checkbox)'
     Write-Host '2 - Install combined test (always enabled; single-player only)'
     Write-Host '3 - Restore original bytecode (Photomode only)'
@@ -106,7 +152,6 @@ try {
     if ($mode -eq 'Q') { return }
     if (Get-Process -Name 'Wartales' -ErrorAction SilentlyContinue) { throw 'Close Wartales before changing game bytecode.' }
     if ($mode -notin @('1','2','3','4','5')) { throw 'Unknown option. No files changed.' }
-    if ($mode -eq '3' -and $currentHash -eq $originalHash) { Write-Host 'Original already installed.'; return }
     if ($currentHash -eq $originalHash) {
         if (-not (Test-Path -LiteralPath $backup)) { Copy-Item -LiteralPath $base -Destination $backup }
     }
@@ -134,44 +179,80 @@ try {
         [Array]::Copy([BitConverter]::GetBytes([int]$data.Length), 0, $data, 4, 4)
         $baseDevHash = if ($mode -in @('2','5')) { $existingHash } else { $checkboxHash }
         if ((Hash-Bytes $data) -ne $baseDevHash) { throw 'Base DevMenu output verification failed. No game files changed.' }
-        if ($mode -in @('1','2')) {
-            $data = Apply-CutDeltas $data
-            [Array]::Copy([BitConverter]::GetBytes([int]$data.Length), 0, $data, 4, 4)
-        }
     }
-    $expectedHash = switch ($mode) { '1' {$combinedCheckboxHash} '2' {$combinedExistingHash} '3' {$originalHash} '4' {$checkboxHash} '5' {$existingHash} }
-    if ((Hash-Bytes $data) -ne $expectedHash) { throw 'Output verification failed. No game files changed.' }
-    # Use real, unique absolute filenames for all three File.Replace arguments.
-    # Windows PowerShell can marshal a null string argument as an empty path.
+    $expectedHash = switch ($mode) { '1' {$checkboxHash} '2' {$existingHash} '3' {$originalHash} '4' {$checkboxHash} '5' {$existingHash} }
+    if ((Hash-Bytes $data) -ne $expectedHash) { throw 'Output verification failed.' }
+    $install = $mode -in @('1','2')
+    $pak = Join-Path $PSScriptRoot 'res.pak'
+    $pakBackup = $pak + '.septelle-test3.bak'
+    $hasBackup = Test-Path -LiteralPath $pakBackup -PathType Leaf
+    $usePak = $install -or $hasBackup
     $token = [Guid]::NewGuid().ToString('N')
-    $temp = $base + '.devmenu.' + $token + '.tmp'
-    $rollback = $base + '.devmenu.' + $token + '.rollback'
+    $temp = $base + '.' + $token + '.tmp'
+    $rollback = $base + '.' + $token + '.rollback'
+    $pakTemp = $pak + '.' + $token + '.tmp'
+    $pakRoll = $pak + '.' + $token + '.rollback'
+    $hlChanged = $false
+    $pakChanged = $false
     try {
-        [IO.File]::WriteAllBytes($temp, $data)
-        if ((Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash -ne $expectedHash) { throw 'Temporary file verification failed.' }
-        if ((Get-FileHash -LiteralPath $base -Algorithm SHA256).Hash -ne $currentHash) { throw 'Game file changed during installation. Please close the game and retry.' }
-        [IO.File]::Replace($temp, $base, $rollback)
-        if ((Get-FileHash -LiteralPath $base -Algorithm SHA256).Hash -ne $expectedHash) {
-            [IO.File]::Copy($rollback, $base, $true)
-            throw 'Installed file verification failed. Previous game file restored.'
+        [IO.File]::WriteAllBytes($temp,$data)
+        if ((Get-FileHash -LiteralPath $temp).Hash -ne $expectedHash) { throw 'Temporary bytecode verification failed.' }
+        $swapPak = $false
+        if ($usePak) {
+            if (-not (Test-Path -LiteralPath $pak -PathType Leaf)) { throw 'Missing res.pak next to hlboot.dat.' }
+            Write-Host 'Checking archive, quest dependencies and armour layers...'
+            $pakHash = (Get-FileHash -LiteralPath $pak).Hash
+            $source = if ($hasBackup) { $pakBackup } else { $pak }
+            $cleanHash = (Get-FileHash -LiteralPath $source).Hash
+            [IO.File]::Copy($source,$pakTemp,$false)
+            if ((Get-FileHash -LiteralPath $pakTemp).Hash -ne $cleanHash) { throw 'Temporary archive copy failed verification.' }
+            [SeptellePak]::Patch($pakTemp)
+            $modHash = (Get-FileHash -LiteralPath $pakTemp).Hash
+            if ($cleanHash -eq '0A3C3A995F21B8409C627013E9EAA420C27669A9EE01E7D2E318B61FEBD368FD' -and $modHash -ne 'B68CAE949763C14C2EF45F51573E2E88C609367A622A1466686D6C5AF1921E02') { throw 'Archive output hash mismatch.' }
+            if ($pakHash -notin @($cleanHash,$modHash)) { throw 'res.pak has changed since Test 3 was installed. Backup retained. Refusing to overwrite an update or another mod.' }
+            $targetPak = if ($install) { $modHash } else { $cleanHash }
+            $swapPak = $targetPak -ne $pakHash
+            if ($swapPak -and -not $install) {
+                [IO.File]::Copy($source,$pakTemp,$true)
+                if ((Get-FileHash -LiteralPath $pakTemp).Hash -ne $cleanHash) { throw 'Restore copy failed verification.' }
+            }
+            if (-not $hasBackup) { $pakRoll = $pakBackup }
         }
-        if (Test-Path -LiteralPath $rollback) {
-            Remove-Item -LiteralPath $rollback -ErrorAction SilentlyContinue
+        if (Get-Process -Name Wartales -ErrorAction SilentlyContinue) { throw 'Close Wartales and retry.' }
+        if ((Get-FileHash -LiteralPath $base).Hash -ne $currentHash) { throw 'hlboot.dat changed during installation.' }
+        if ($swapPak -and (Get-FileHash -LiteralPath $pak).Hash -ne $pakHash) { throw 'res.pak changed during installation.' }
+        if ($currentHash -ne $expectedHash) {
+            [IO.File]::Replace($temp,$base,$rollback)
+            $hlChanged = $true
+            if ((Get-FileHash -LiteralPath $base).Hash -ne $expectedHash) { throw 'Installed bytecode verification failed.' }
         }
+        if ($swapPak) {
+            if (Test-Path -LiteralPath $pakRoll) { throw 'Archive backup destination already exists.' }
+            [IO.File]::Replace($pakTemp,$pak,$pakRoll)
+            $pakChanged = $true
+            if ((Get-FileHash -LiteralPath $pak).Hash -ne $targetPak -or (Get-FileHash -LiteralPath $pakRoll).Hash -ne $pakHash) { throw 'Installed archive verification failed.' }
+        }
+    } catch {
+        $reason = $_.Exception.Message
+        if ($pakChanged) {
+            try { [IO.File]::Copy($pakRoll,$pak,$true) } catch { Write-Warning "Recover res.pak from $pakRoll before playing." }
+        }
+        if ($hlChanged) {
+            try { [IO.File]::Copy($rollback,$base,$true) } catch { Write-Warning "Recover hlboot.dat from $rollback before playing." }
+        }
+        throw $reason
     } finally {
-        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue }
+        foreach ($f in @($temp,$pakTemp)) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue } }
     }
-    switch ($mode) {
-        '1' { Write-Host 'Success: Combined experimental bytecode installed (new-game checkbox).' -ForegroundColor Green }
-        '2' { Write-Host 'Success: Combined experimental bytecode installed (always enabled; single-player only).' -ForegroundColor Green }
-        '3' { Write-Host 'Success: Original game bytecode restored.' -ForegroundColor Green }
-        '4' { Write-Host 'Success: Standalone DevMenu v0.18 checkbox bytecode restored.' -ForegroundColor Green }
-        '5' { Write-Host 'Success: Standalone DevMenu v0.18 always-enabled bytecode restored.' -ForegroundColor Green }
+    if ($hlChanged) { Remove-Item -LiteralPath $rollback -ErrorAction SilentlyContinue }
+    if ($pakChanged -and $hasBackup) { Remove-Item -LiteralPath $pakRoll -ErrorAction SilentlyContinue }
+    if ($install) {
+        Write-Host 'Test 3 installed. Ctrl+I includes ten extra armour layers. Check the Gosenberg border in Tiltren for Septelle''s mission.' -ForegroundColor Green
+    } else {
+        Write-Host 'Test 3 resources removed. Selected bytecode verified. Save progress and DLL are unchanged.' -ForegroundColor Green
     }
-    if ($mode -in @('1','2')) { Write-Host 'Cut Content: hold Ctrl+Shift+I to open the cut-only inventory (no forge blueprint bundles); Ctrl+I opens the normal list.' }
-    Write-Host 'Original backup retained. Start Wartales normally.'
+    Write-Host 'Original backups retained.'
 } catch {
     Write-Host ('Installation failed: ' + $_.Exception.Message) -ForegroundColor Red
-    Write-Host 'If the game file was changed, restore it with option 3 or use the original backup before launching Wartales.'
     exit 1
 }

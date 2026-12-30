@@ -1,61 +1,42 @@
-WARTALES - PHOTOMODE + DEVMENU - COMBINED TEST 2
+WARTALES - PHOTOMODE + DEVMENU - COMBINED TEST 3
+Single-player test. Use a copy of your save. World changes can persist.
 
-Experimental single-player build: Photomode #68 + DevMenu v0.18.
-The standalone mods and their original GitHub branches have not changed.
-The installer accepts only the verified December 22, 2026 game bytecode
-and the exact corresponding standalone or combined DevMenu variants.
-Test 1 can be upgraded directly with installation option 1 or 2.
+INSTALL OR UPGRADE FROM TEST 1/2
+1. Close Wartales and back up your saves and any installed dinput8.dll.
+2. Extract into the game directory containing hlboot.dat and res.pak.
+   Keep the existing original DevMenu backup. Allow about 1 GB free.
+3. Run Wartales-Combined-Test.cmd and choose 1 (new-game developer
+   checkbox) or 2 (always enabled, including existing single-player saves).
+   Installing only the DLL will not apply the quest or inventory changes.
+4. Launch the game and load a test save. Both options enable the quest
+   when the old world manager initializes, independently of cheat access.
 
-INSTALLATION
-1. Close Wartales and back up your saves. Use a disposable/copy save.
-2. Back up your currently installed dinput8.dll outside the game folder.
-3. Extract all files from this archive into the game installation folder
-   containing hlboot.dat. Use the combined dinput8.dll, not two DLLs.
-4. Run Wartales-Combined-Test.cmd. Select option 1 for the new-game
-   developer menu checkbox, or option 2 for always-enabled DevMenu
-   (including existing single-player saves).
-5. Start Wartales normally.
+SEPTELLE - THE BARON'S TALE
+The test removes the old rank 3 prerequisite. Look for the mission at
+the Gosenberg border crossing in Tiltren. If necessary leave the interior,
+return to the world and reload your test save. No new custom notification.
+- Speak to the bandit there and accept the job.
+- Recruit Septelle at Tiltren Jail for 75 Krowns.
+- With her accompanying you, win two fights against guard patrols or
+  militia in Tiltren. Follow her dialogue and wait for Perault's message.
+- Meet Lieutenant Perault west of Stromkapp and win the encounter.
+- Return to the original bandit and finish both conversations.
+The original reward entries are PathCrimeM1 (RecipeOilProcPoison1)
+and 100 Influence. No steps or rewards are automatically completed.
+If progression stalls, report the last dialogue, marker and region.
+The archived chain is experimental and has not been played end to end.
 
-CONTROLS
-F10           Toggle Photomode.
-Num /         In Photomode: cycle tomb directional light (off + 8 angles).
-              Outside Photomode: reserved for the native DevMenu console.
-Num 5         Reset camera.
-Num 2/4/6/8   Existing camera movement.
-Num 7/9       Existing pitch controls.
-Num +/-       Existing zoom controls.
-Page Up/Down  Existing vertical camera controls.
-F6/F7         Existing portrait/wide character viewer.
-F8            Map reveal toggle.
-F9            Unassigned.
-Ctrl+I        Normal DevMenu inventory.
-Ctrl+Shift+I  Open the separate Cut Content inventory (hold Shift until open).
-              Close it and open with Ctrl+I to return to the normal list.
-
-EXPERIMENTAL HIDDEN CONTENT
-The separate Cut Content inventory includes ONLY entries excluded by the
-game's hideInCheatMenu flag, excluding forge blueprint bundles. The
-remaining native checks (including icon availability and DLC/feature
-access) still apply. The normal inventory is unchanged.
-
-Quest, NPC and location activation is planned, not implemented in Test 2.
-See CUT-CONTENT-RESEARCH.md in the GitHub branch for verified candidates
-and dependencies that still need to be tested.
-No items are added automatically. Some hidden items may be unfinished,
-nonfunctional or inappropriate for a regular save. Test on a copy only.
+CTRL+I AND PHOTOMODE
+Ctrl+I now also lists ten formerly hidden armour layers. Ordinary filters
+still apply. No extra Cut Content menu, forge bundles or hidden tools.
+F10 Photomode. Num / cycles tomb light in Photomode, otherwise console.
+Num 5 reset. Camera, F6/F7 previews and F8 map reveal retain Test 2 controls.
 
 RESTORE
-Option 3 restores original hlboot.dat (Photomode only).
-Option 4 restores standalone DevMenu v0.18 checkbox bytecode.
-Option 5 restores standalone DevMenu v0.18 always-enabled bytecode.
-For the original standalone Photomode, replace the combined dinput8.dll
-with your backed-up original #68 DLL. Remove the DLL if you do not want
-Photomode. The installer preserves and verifies the original DevMenu
-backup (hlboot.dat.devmenu.390d66628b94.bak). It refuses unknown hashes.
-It does not redistribute the complete game bytecode.
-
-TEST STATUS
-Both bytecode variants have been independently reproduced and verified
-offline against their SHA-256 hashes. The game has not been run with this
-test build. Please report any unexpected key behavior or crashes with
-wartales_hideui.log. Never use experimental mods on your only save.
+Run this Test 3 installer again before removing it. Option 3 restores
+original bytecode, 4/5 restore standalone DevMenu checkbox/always-on.
+All three restore the pre-test archive if its backup is present.
+Backups: res.pak.septelle-test3.bak and hlboot.dat.devmenu.390d66628b94.bak.
+Never replace an updated game archive with an older backup. The installer
+checks the backup and refuses conflicting changes. Restore your previous
+DLL separately. Use your pre-test save to undo campaign progress.

@@ -507,7 +507,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Combined Test 2: Photo Mode #68 + DevMenu v0.18; Num/ shared by active Photo Mode and native console");
+    log_line("worker thread started | Combined Test 3: Photo Mode #68 + DevMenu v0.18; Num/ shared by active Photo Mode and native console");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {

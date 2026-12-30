@@ -1,44 +1,24 @@
-# Cut Content: research and implementation status
+# Test 3 - Septelle
 
-## Test 2: available
+The initial prefab-only search missed the prison and border NPCs. Both
+are in Tiltren .l3d scenes. The separate Test 2 inventory is retired.
+BundleForge inherits Gear, so filtering only the non-gear loop in Test 2
+did not exclude these bundles. Test 3 restores the original DevMenu code
+and edits only the ten hidden ArmorLayer visibility flags in data.cdb.
 
-- Ctrl+I: original DevMenu inventory.
-- Ctrl+Shift+I: separate cut-only item list, labeled Cut Content.
-- Only items with `hideInCheatMenu` enabled, excluding `BundleForge` and
-  its descendants; original icon and content-access checks remain.
-- The December 15 data snapshot has 81 hidden entries: 46 forge bundles,
-  22 base gear templates without icons, 10 armor layers and 3 camp tools.
-  The latter 13 are candidates, subject to runtime checks. They are not all
-  necessarily removed content. No item is automatically granted.
+The installer replaces the commented Crime Path opening block of
+WorldwidePathManager with a guarded one-time mission start. It deliberately
+omits the old rank gate and malformed notification call. The other paths,
+the current WorldwidePathManager2 and existing quest stages remain intact.
 
-## Next: curated activation entries
+| Stage | Source and transition |
+| --- | --- |
+| Start | RegionWorldwide.prefab sets pathCrime1Started and targets BorderGosenberg |
+| Offer | GosenbergBorderPost.l3d, S1GosenbergBorderPostBandit1 sets pathCrime1Accepted |
+| Companion | Prison.l3d, S1PrisonCriminalDaughter1 has Accompany for 75 Gold |
+| Patrols | onAccompanyFightEvent counts eligible wins in Alazar_Aneding. Both leader definitions exist in systemic/npcs.prefab |
+| Encounter | WorldwidePathManager delays lieutenant notification. Region.prefab contains both roaming groups and dialogue handlers |
+| Return | S1CriminalPath1Leader sets pathCrime1Ended after Perault. The border NPCs finish the mission and grant PathCrimeM1 and 100 Influence |
 
-The supplied December 15 game resource snapshot contains surviving old
-quest scripts, dialogue data and world variables. The installed December 22
-bytecode was analyzed separately. The current live resource version and
-the quest chains have not been tested.
-
-| Category | Internal identifier | Evidence | Status |
-| --- | --- | --- | --- |
-| Quest | `pathCrime1Started` | `WorldwidePathManager` in `RegionWorldwide.prefab` has the Crime Path opening block commented out; original Septelle dialogue survives. | Needs dependency audit. |
-| NPC | `S1CriminalPath1Leader` | Hidden roaming NPC; references `S1PrisonCriminalDaughter1`. | Original prison NPC reference not resolved in supplied prefabs; do not activate blindly. |
-| NPC | `S1CrimePath1LieutenantLeader` | Hidden Lieutenant Perault with dialogue and fight callbacks. | Dependent on Crime Path progression. |
-| Quest / NPC | `pathMight1Started` / `T3TavernPathMightCompanion` | Hidden Brotherhood envoy in `T3Tavern.prefab` has an onInit check for the original world flag and existing mission acceptance script. | Good candidate; test complete quest flow before offering an activation button. |
-| Location | `S1PathMight1Lair` | Place data and references survive. The old manager sets visibility from `world.pathMight1Accepted`. | Must be tied to the old quest rather than forcing visibility globally. |
-| Quest / NPC | `pathKnowledge1Started` / `S1EdoranBorderPostErudit` | Hidden Professor Hermann in `EdoranBorderPost.prefab`, original flag and acceptance script survive. | Good candidate; check all mission destinations and required item references. |
-| Quest | `pathTrade1Started` | Commented Trade Path start block in old manager; world variables remain. | Further dependency audit needed. |
-
-`content/script/Paths.hx` contains an empty initializer. This does not
-mean all old quest assets are gone: the old manager and individual prefab
-scripts survive. It also does not mean they are currently playable.
-
-## Design for future activation
-
-A dedicated, searchable in-game Cut Content menu should offer Items, Quests,
-NPCs and Locations. Each entry must carry its specific identifiers,
-dependency checks and activation state. Confirm persistent changes in a
-test save before making them available. Avoid bulk unhide: many hidden
-entities belong to ordinary quest progression rather than cut content.
-Never assume removed dependencies can be restored by setting a flag.
-
-Test 2 does not modify world flags, quests, NPCs, locations or game assets.
+Offline checks cover resource structure and references. In-game outcome,
+cutscene assets and old-save behavior still require playtesting.
