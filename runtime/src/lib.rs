@@ -506,7 +506,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa December 30 tomb XYZ camera and exit arrows; Photo Mode only directional light and dynamic shadows (F6/F7/F8/F10, Num/)");
+    log_line("worker thread started | Photo Mode Fardensa camera reset edge and PlaceView vertical translation; tomb exit arrows and directional lighting (F6/F7/F8/F10, Num/)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -632,6 +632,11 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                         }
                         if let Err(err) = ensure_title_update_detour(api) {
                             log_line(&format!("title update hook failed: {err}"));
+                        }
+                        // Hide tomb arrows independently of the Num/ light.
+                        // Install the shared render hook on Photo Mode entry.
+                        if let Err(err) = ensure_tomb_render_hook(api) {
+                            log_line(&format!("tomb visual render hook failed: {err}"));
                         }
                         if let Err(err) = ensure_pitch_input_detour(api) {
                             log_line(&format!("extended pitch hook failed: {err}"));
@@ -820,20 +825,28 @@ thread_local! {
     static TOMB_DIR_LIGHT: Cell<*mut TombLiveLight> = const { Cell::new(null_mut()) };
 }
 fn ensure_tomb_ambient_render_detour(api: &HashLinkApi) -> Result<(), String> {
-    // Restore the Build 65 hook timing: only Num/ installs Game.render.
+    // The render hook can already be installed for arrow hiding, but
+    // resolve the optional directional-light APIs only when Num/ is used.
+    if TOMB_DIR_API.get().is_none() {
+        let rt = find_runtime_context(api)?;
+        let native = resolve_tomb_dir_api(api, &rt)
+            .ok_or_else(|| "native directional light/shadow APIs unavailable; no lighting changes applied".to_string())?;
+        let _ = TOMB_DIR_API.set(native);
+        log_line("Num/: directional light/shadow APIs resolved");
+    }
+    ensure_tomb_render_hook(api)
+}
+fn ensure_tomb_render_hook(api: &HashLinkApi) -> Result<(), String> {
     if ORIGINAL_TOMB_AMBIENT_RENDER.load(Ordering::Acquire) != 0 { return Ok(()); }
     if preview_gc_root_fns().is_none() {
         return Err("required HashLink GC exports unavailable".to_string());
     }
     let rt = find_runtime_context(api)?;
-    let native = resolve_tomb_dir_api(api, &rt)
-        .ok_or_else(|| "native directional light/shadow APIs unavailable; no lighting changes applied".to_string())?;
-    let _ = TOMB_DIR_API.set(native);
     let site = find_method_site_from_metadata(&rt, "Game", "render")
         .ok_or_else(|| "Game.render not found".to_string())?;
     install_checked_map_detour(site.start, tomb_ambient_render_detour as *const c_void,
         &ORIGINAL_TOMB_AMBIENT_RENDER)?;
-    log_line("Num/: installed Photo Mode only directional light with dynamic shadows; ambient untouched");
+    log_line("Photo Mode: installed tomb render hook (arrows and optional directional light)");
     Ok(())
 }
 fn tomb_obj(api: &HashLinkApi, obj: *mut VDynamic, name: &str) -> Option<*mut VDynamic> {
@@ -881,9 +894,9 @@ impl Drop for TombLightRoot {
 // world.Ruins.init loads exactly four arrow models into its own
 // Array<Object>. world.Ruins.update also reads their visibility bit for
 // cursor-light intensity. Hide ONLY the currently visible arrow roots
-// after Game.update and restore that bit before the next simulation.
-// This uses the existing Game.update detour, not an extra render hook.
-// Native GC roots keep the saved models valid until the next update.
+// during Game.render and restore that bit before simulation resumes.
+// Reuse the native GC roots so a scene change during render cannot leave
+// a stale object address to restore.
 static TOMB_ARROWS_LOGGED: AtomicBool = AtomicBool::new(false);
 struct TombArrowScope {
     api: &'static HashLinkApi,
@@ -920,131 +933,6 @@ impl Drop for TombArrowScope {
             set_slot_model_visible(self.api, root.ptr(), true);
         }
     }
-}
-
-// Keep tomb presentation changes in the already installed Game.update
-// detour. In particular do not install Game.render before the legacy
-// camera hooks on F10. The optional light retains its independent Num/
-// hook and has no interaction with this state.
-#[derive(Clone, Copy, Default)]
-struct TombPanState {
-    mode: usize,
-    room: usize,
-    camera: usize,
-    pan: [f64; 3],
-    applied: Option<CampApplied>,
-}
-thread_local! {
-    static TOMB_PAN: Cell<TombPanState> = Cell::new(TombPanState::default());
-    static TOMB_ARROW_FRAME: std::cell::RefCell<Option<TombArrowScope>> = const { std::cell::RefCell::new(None) };
-}
-static TOMB_PAN_LOGGED: AtomicBool = AtomicBool::new(false);
-static TOMB_PAN_FAILED: AtomicBool = AtomicBool::new(false);
-
-fn restore_tomb_frame_visuals(game: *mut VDynamic) {
-    // Restore arrows before world.Ruins.update uses their visibility
-    // bits in the cursor-light calculation.
-    TOMB_ARROW_FRAME.with(|s| drop(s.borrow_mut().take()));
-    let mut state = TOMB_PAN.with(Cell::get);
-    let applied = state.applied.take();
-    if let Some(applied) = applied {
-        if let Some(api) = HASHLINK.get() {
-            if let Some((mode, _)) = active_tomb(api, game) {
-                if mode as usize == state.mode {
-                    if let Some((camera, _, _, _)) = scene_camera_vectors(api, mode) {
-                        if camera as usize == state.camera {
-                            undo_camp_camera(api, mode, applied);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    TOMB_PAN.with(|s| s.set(state));
-}
-
-fn apply_tomb_frame_visuals(game: *mut VDynamic, dt: f64) {
-    let Some(api) = HASHLINK.get() else { return; };
-    if !tomb_photo_active() {
-        TOMB_PAN.with(|s| s.set(TombPanState::default()));
-        return;
-    }
-    let Some((mode, _)) = active_tomb(api, game) else {
-        TOMB_PAN.with(|s| s.set(TombPanState::default()));
-        return;
-    };
-    TOMB_ARROW_FRAME.with(|s| *s.borrow_mut() = TombArrowScope::begin(api, mode));
-    if apply_tomb_pan(api, mode, dt).is_none() && !TOMB_PAN_FAILED.swap(true, Ordering::Relaxed) {
-        log_line("Photo Mode: tomb XYZ camera unavailable; native camera unchanged");
-    }
-}
-fn apply_tomb_pan(api: &HashLinkApi, mode: *mut VDynamic, dt: f64) -> Option<()> {
-    let (camera, pos, target, _) = scene_camera_vectors(api, mode)?;
-    let keys = camp_vector_keys(api, pos, target)?;
-    let refresh = preview_camera_update_fn(api)?;
-    let room = tomb_obj(api, mode, "currentRoom").map_or(0, |p| p as usize);
-    let mut state = TOMB_PAN.with(Cell::get);
-    if state.mode != mode as usize || state.room != room || state.camera != camera as usize
-        || key_held(VK_NUMPAD5) {
-        state = TombPanState { mode: mode as usize, room, camera: camera as usize, ..TombPanState::default() };
-    }
-    let p = camp_read_vector(api, pos, keys);
-    let t = camp_read_vector(api, target, keys);
-    if !p.iter().chain(t.iter()).all(|v| v.is_finite()) { return None; }
-    let delta = std::array::from_fn::<_, 3, _>(|i| p[i] - t[i]);
-    let distance = delta.iter().map(|v| v*v).sum::<f64>().sqrt();
-    if !distance.is_finite() || !(0.001..=100000.0).contains(&distance) { return None; }
-    if !key_held(VK_NUMPAD0) && !key_held(VK_NUMPAD5) && !large_preview_visible()
-        && dt.is_finite() && dt > 0.0 {
-        let x = held_axis(VK_NUMPAD6, VK_NUMPAD4);
-        let y = held_axis(VK_NUMPAD8, VK_NUMPAD2);
-        let z = held_axis(VK_PAGE_UP, VK_PAGE_DOWN);
-        if x != 0.0 || y != 0.0 || z != 0.0 {
-            // Fixed PlaceView cameras do not use World.updateCamera for
-            // vertical travel. Move both live vectors along ground XY
-            // and world Z, without changing their orbit or authored pose.
-            unsafe { refresh(camera); }
-            let mut movement = [0.0, 0.0, z];
-            if let Some((right, forward)) = camp_ground_axes(api, camera, delta) {
-                movement[0] = x * right[0] + y * forward[0];
-                movement[1] = x * right[1] + y * forward[1];
-                let len = movement[0].hypot(movement[1]);
-                if len > 1e-8 {
-                    let scale = (x*x+y*y).sqrt()/len;
-                    movement[0] *= scale;
-                    movement[1] *= scale;
-                }
-            } else {
-                // Screen-relative fallback from the current orbit direction.
-                let h = delta[0].hypot(delta[1]);
-                if h > 1e-8 {
-                    movement[0] = (-x*delta[1]-y*delta[0])/h;
-                    movement[1] = (x*delta[0]-y*delta[1])/h;
-                }
-            }
-            let norm = (x*x+y*y+z*z).sqrt().max(1.0);
-            let rate = (distance * CAMERA_ANGULAR_RATE).clamp(0.05, 40.0) * dt.min(0.1) / norm;
-            for i in 0..3 {
-                state.pan[i] = (state.pan[i] + movement[i]*rate).clamp(-100.0, 100.0);
-            }
-            if !TOMB_PAN_LOGGED.swap(true, Ordering::Relaxed) {
-                log_line("Photo Mode: active PlaceView XYZ camera translation (Num2/4/6/8, PageUp/Down)");
-            }
-        }
-    }
-    if state.pan != [0.0; 3] {
-        let written_pos = std::array::from_fn(|i| p[i] + state.pan[i]);
-        let written_target = std::array::from_fn(|i| t[i] + state.pan[i]);
-        camp_write_vector(api, pos, keys, written_pos);
-        camp_write_vector(api, target, keys, written_target);
-        unsafe { refresh(camera); }
-        state.applied = Some(CampApplied {
-            pos: pos as usize, target: target as usize,
-            base_pos: p, base_target: t, written_pos, written_target,
-        });
-    }
-    TOMB_PAN.with(|s| s.set(state));
-    Some(())
 }
 
 struct TombLiveLight {
@@ -1158,6 +1046,7 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
     }
     let presses = TOMB_AMBIENT_PENDING.swap(0, Ordering::AcqRel);
     let mut state = TOMB_AMBIENT_STATE.with(Cell::get);
+    let mut arrow_scope = None;
     if let Some(api) = HASHLINK.get() {
         if !tomb_photo_active() {
             // Remove the real light before drawing the first normal-mode
@@ -1194,6 +1083,9 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
             } else {
                 tomb_detach_light(api);
             }
+            // Hide navigation markers only for the draw, even when the
+            // optional directional light is switched off.
+            arrow_scope = TombArrowScope::begin(api, mode);
         } else {
             tomb_detach_light(api);
             if state.direction_step != 0 { log_line("Num/: normal lighting restored on tomb exit"); }
@@ -1203,6 +1095,7 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
     }
     TOMB_AMBIENT_STATE.with(|cell| cell.set(state));
     original(game, engine);
+    drop(arrow_scope);
     TOMB_AMBIENT_RUNNING.with(|running| running.set(false));
 }
 
@@ -1221,7 +1114,9 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         return;
     }
 
-    restore_tomb_frame_visuals(game);
+    // Sample Num5 once before any held-key checks can consume its low bit.
+    let _reset_input = CameraResetInputScope::begin();
+    restore_place_camera_height(game);
     let preview_was_active=large_preview_visible();
     restore_preview_freecam(game);
     restore_large_preview_layout(game);
@@ -1238,7 +1133,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         ));
     }
     if !desired_hidden && was_hidden {
-        TOMB_PAN.with(|s| s.set(TombPanState::default()));
+        PLACE_CAMERA_STATE.with(|s| s.set(PlaceCameraState::default()));
         stop_held_camera_travel(game);
         reset_battle_pan(game);
         reset_fief_camera(game);
@@ -1312,6 +1207,7 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         hide_battle_extra_visuals(game);
     }
     if !desired_hidden && !keep_hidden {
+        PLACE_CAMERA_STATE.with(|s| s.set(PlaceCameraState::default()));
         clear_camera_reset_snapshot();
         clear_hidden_targets();
         return;
@@ -1341,7 +1237,9 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
             Err(err) => log_line(&format!("toggle skipped: {err}")),
         }
     }
-    apply_tomb_frame_visuals(game, dt);
+    // PlaceView (buildings, caves, tombs) does not call World.updateCamera.
+    // Preserve native horizontal/pitch/zoom travel and add only height.
+    update_place_camera(game, dt);
 }
 
 unsafe extern "system" fn layer_element_set_visible_detour(
@@ -1550,9 +1448,41 @@ fn resolve_world_object(
         .or_else(|| dyn_get_object(api, game, hashes.mode, "mode"))
 }
 
+// Num5 needs a shared snapshot: Win32 clears the low press bit on
+// every GetAsyncKeyState call, including the previous held-key checks.
+#[derive(Clone, Copy)]
+struct CameraResetInput { down: bool, pressed: bool }
+thread_local! {
+    static CAMERA_RESET_INPUT: Cell<Option<CameraResetInput>> = const { Cell::new(None) };
+    static LAST_CAMERA_RESET_DOWN: Cell<bool> = const { Cell::new(false) };
+}
+struct CameraResetInputScope;
+impl CameraResetInputScope {
+    fn begin() -> Self {
+        let active = REQUESTED_HIDDEN.load(Ordering::Acquire) || hidden_active() || large_preview_visible();
+        if active {
+            let raw = unsafe { GetAsyncKeyState(VK_NUMPAD5) as u16 };
+            let down = raw & 0x8000 != 0;
+            let previous = LAST_CAMERA_RESET_DOWN.with(|s| s.replace(down));
+            let pressed = (down && !previous) || (!down && !previous && raw & 1 != 0);
+            CAMERA_RESET_INPUT.with(|s| s.set(Some(CameraResetInput { down, pressed })));
+            if pressed { log_line("Num5: camera reset key detected"); }
+        } else {
+            LAST_CAMERA_RESET_DOWN.with(|s| s.set(false));
+            CAMERA_RESET_INPUT.with(|s| s.set(None));
+        }
+        Self
+    }
+}
+impl Drop for CameraResetInputScope {
+    fn drop(&mut self) { CAMERA_RESET_INPUT.with(|s| s.set(None)); }
+}
 // Held-state sampling rather than the low-bit key-press latch.
 // Opposing keys cancel and every inactive axis receives zero velocity.
 fn key_held(virtual_key: i32) -> bool {
+    if virtual_key == VK_NUMPAD5 {
+        if let Some(input) = CAMERA_RESET_INPUT.with(Cell::get) { return input.down || input.pressed; }
+    }
     unsafe { (GetAsyncKeyState(virtual_key) as u16 & 0x8000) != 0 }
 }
 
@@ -1648,10 +1578,7 @@ fn apply_held_camera_travel(game: *mut VDynamic) {
     }
     let zoom = held_axis(VK_NUMPAD_ADD, VK_NUMPAD_SUBTRACT);
     write_number_field(api, world, h.zoom_travelling_speed, if zoom == 0.0 { 0.0 } else { zoom * camera_zoom_travel_rate(api, world) });
-    if active_tomb(api, game).is_some()
-        || (ORIGINAL_BATTLE_PAN.load(Ordering::Acquire) != 0 && active_battle(api, game).is_some()) {
-        // Tomb PlaceView has its own persistent XYZ offset; avoid duplicate
-        // motion through the legacy World.cameraTravelling fields.
+    if ORIGINAL_BATTLE_PAN.load(Ordering::Acquire) != 0 && active_battle(api, game).is_some() {
         write_number_field(api, travel, h.dx, 0.0);
         write_number_field(api, travel, h.dy, 0.0);
         return;
@@ -1694,6 +1621,9 @@ fn write_number_field(api: &HashLinkApi, object: *mut VDynamic, field_hash: i32,
 }
 
 fn key_pressed(virtual_key: i32) -> bool {
+    if virtual_key == VK_NUMPAD5 {
+        if let Some(input) = CAMERA_RESET_INPUT.with(Cell::get) { return input.pressed; }
+    }
     unsafe { (GetAsyncKeyState(virtual_key) as u16 & 0x0001) != 0 }
 }
 
@@ -3795,6 +3725,165 @@ unsafe extern "system" fn camera_height_detour(world: *mut VDynamic, dt: f64) {
     CAMERA_HEIGHT_STATE.with(|slot| slot.set(state));
 }
 
+
+// HLB7 world.PlaceView.updateCamera operates on its own virtual orbit
+// controller and center, rather than world.World.updateCamera. Apply an
+// independent, reversible vertical presentation offset to the actual
+// scene camera. Snapshot the native indoor orbit for Num5 as well.
+#[derive(Clone, Copy, Default)]
+struct PlaceCameraState {
+    mode: usize,
+    scene_camera: usize,
+    controller: usize,
+    center: usize,
+    room: usize,
+    snapshot: Option<[f64; 9]>,
+    height: f64,
+    applied: Option<CampApplied>,
+}
+thread_local! {
+    static PLACE_CAMERA_STATE: Cell<PlaceCameraState> = Cell::new(PlaceCameraState::default());
+}
+static PLACE_CAMERA_POSITION_FN: OnceLock<usize> = OnceLock::new();
+static PLACE_HEIGHT_LOGGED: AtomicBool = AtomicBool::new(false);
+static PLACE_HEIGHT_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+const PLACE_ORBIT_FIELDS: [&str; 5] = ["angleX", "angleZ", "distance", "lerpAngleX", "lerpAngleZ"];
+const PLACE_CENTER_FIELDS: [&str; 4] = ["x", "y", "z", "w"];
+
+fn active_place_view(api: &HashLinkApi, game: *mut VDynamic) -> Option<*mut VDynamic> {
+    let mode = tomb_obj(api, game, "mode")?;
+    tomb_is_type(mode, "world.PlaceView").then_some(mode)
+}
+fn place_orbit_parts(api: &HashLinkApi, mode: *mut VDynamic) -> Option<(*mut VDynamic, *mut VDynamic)> {
+    let controller = dyn_get_object_loose(api, mode, hash(api,"camera"), "camera")?;
+    if unsafe { (*(*controller).t).kind } != 15 { return None; }
+    let center = tomb_obj(api, mode, "center")?;
+    if !tomb_is_type(center, "h3d.Vector4Impl") { return None; }
+    for name in PLACE_CENTER_FIELDS {
+        let ty = lookup_field_type(unsafe { (*center).t }, hash(api,name), name)?;
+        if unsafe { (*ty).kind } != 6 { return None; }
+    }
+    Some((controller, center))
+}
+fn place_orbit_values(api: &HashLinkApi, controller: *mut VDynamic, center: *mut VDynamic) -> Option<[f64;9]> {
+    let mut values = [0.0;9];
+    for (i,name) in PLACE_ORBIT_FIELDS.into_iter().enumerate() {
+        values[i] = unsafe { (api.dyn_getd)(controller, hash(api,name)) };
+    }
+    for (i,name) in PLACE_CENTER_FIELDS.into_iter().enumerate() {
+        values[5+i] = unsafe { (api.dyn_getd)(center, hash(api,name)) };
+    }
+    values.iter().all(|v| v.is_finite()).then_some(values)
+}
+fn place_update_position(api: &HashLinkApi, mode: *mut VDynamic) {
+    let addr = if let Some(&addr) = PLACE_CAMERA_POSITION_FN.get() { addr } else {
+        let Ok(rt) = find_runtime_context(api) else { return; };
+        let Some(site) = find_method_site_from_metadata(&rt, "world.PlaceView", "updateCameraPos") else { return; };
+        let _ = PLACE_CAMERA_POSITION_FN.set(site.start);
+        site.start
+    };
+    let update: unsafe extern "system" fn(*mut VDynamic) = unsafe { std::mem::transmute(addr) };
+    unsafe { update(mode); }
+}
+fn restore_place_camera_height(game: *mut VDynamic) {
+    let mut state = PLACE_CAMERA_STATE.with(Cell::get);
+    let applied = state.applied.take();
+    PLACE_CAMERA_STATE.with(|s| s.set(state));
+    let Some(applied) = applied else { return; };
+    let Ok(api) = resolve_hashlink() else { return; };
+    let Some(mode) = active_place_view(api, game) else { return; };
+    if mode as usize != state.mode { return; }
+    let Some((camera, pos, target, key)) = scene_camera_vectors(api, mode) else { return; };
+    if camera as usize != state.scene_camera || pos as usize != applied.pos || target as usize != applied.target { return; }
+    // The effect only wrote Z; preserve any newly changed X/Y values.
+    let mut changed = false;
+    for (obj, written, base) in [(pos, applied.written_pos[2], applied.base_pos[2]),
+                                 (target, applied.written_target[2], applied.base_target[2])] {
+        let value = unsafe { (api.dyn_getd)(obj,key) };
+        if (value-written).abs() < 0.00001 {
+            write_number_field(api,obj,key,base);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Some(refresh) = preview_camera_update_fn(api) { unsafe { refresh(camera); } }
+    }
+}
+fn update_place_camera(game: *mut VDynamic, dt: f64) {
+    if !REQUESTED_HIDDEN.load(Ordering::Acquire) || !hidden_active() {
+        PLACE_CAMERA_STATE.with(|s| s.set(PlaceCameraState::default()));
+        return;
+    }
+    let Ok(api) = resolve_hashlink() else { return; };
+    let Some(mode) = active_place_view(api, game) else {
+        PLACE_CAMERA_STATE.with(|s| s.set(PlaceCameraState::default()));
+        return;
+    };
+    if apply_place_camera(api, mode, dt).is_none() && !PLACE_HEIGHT_UNAVAILABLE.swap(true,Ordering::Relaxed) {
+        log_line("PlaceView: camera height unavailable; native camera unchanged");
+    }
+}
+fn apply_place_camera(api: &HashLinkApi, mode: *mut VDynamic, dt: f64) -> Option<()> {
+    let (camera, pos, target, key) = scene_camera_vectors(api, mode)?;
+    let refresh = preview_camera_update_fn(api)?;
+    let parts = place_orbit_parts(api,mode);
+    let (controller_id, center_id) = parts.map_or((0,0), |(c,p)| (c as usize,p as usize));
+    let room = if tomb_is_type(mode,"world.Ruins") { tomb_obj(api,mode,"currentRoom").map_or(0,|p|p as usize) } else { 0 };
+    let mut state = PLACE_CAMERA_STATE.with(Cell::get);
+    if state.mode != mode as usize || state.scene_camera != camera as usize
+        || state.controller != controller_id || state.center != center_id || state.room != room {
+        state = PlaceCameraState {
+            mode:mode as usize, scene_camera:camera as usize, controller:controller_id, center:center_id, room,
+            snapshot:parts.and_then(|(c,p)|place_orbit_values(api,c,p)), ..PlaceCameraState::default()
+        };
+        if state.snapshot.is_some() { log_line("Num5: PlaceView camera snapshot captured"); }
+    }
+    if key_pressed(VK_NUMPAD5) && !large_preview_visible() {
+        state.height = 0.0;
+        if let (Some((controller,center)),Some(values)) = (parts,state.snapshot) {
+            for (i,name) in PLACE_ORBIT_FIELDS.into_iter().enumerate() {
+                write_number_field(api,controller,hash(api,name),values[i]);
+            }
+            for (i,name) in PLACE_CENTER_FIELDS.into_iter().enumerate() {
+                write_number_field(api,center,hash(api,name),values[5+i]);
+            }
+            // Native method rebuilds pos/target from typed orbit fields.
+            place_update_position(api,mode);
+            unsafe { refresh(camera); }
+            log_line("Num5: PlaceView orbit and height restored");
+        } else {
+            log_line("Num5: PlaceView height restored; native orbit snapshot unavailable");
+        }
+    }
+    let keys = camp_vector_keys(api,pos,target)?;
+    let p = camp_read_vector(api,pos,keys);
+    let t = camp_read_vector(api,target,keys);
+    if !p.iter().chain(t.iter()).all(|v|v.is_finite()) { return None; }
+    let distance = p.into_iter().zip(t).map(|(a,b)|(a-b)*(a-b)).sum::<f64>().sqrt();
+    if !large_preview_visible() && !key_held(VK_NUMPAD0) && !key_held(VK_NUMPAD5)
+        && distance.is_finite() && distance > 0.001 && dt.is_finite() && dt > 0.0 {
+        let z = held_axis(VK_PAGE_UP,VK_PAGE_DOWN);
+        if z != 0.0 {
+            let rate = (distance * CAMERA_ANGULAR_RATE).clamp(0.05,40.0);
+            state.height = (state.height + z*rate*dt.min(0.1)).clamp(-CAMERA_HEIGHT_LIMIT,CAMERA_HEIGHT_LIMIT);
+            if !PLACE_HEIGHT_LOGGED.swap(true,Ordering::Relaxed) {
+                log_line("Photo Mode: PlaceView Page Up/Down vertical translation active");
+            }
+        }
+    }
+    if state.height != 0.0 {
+        let written_pos = [p[0],p[1],p[2]+state.height];
+        let written_target = [t[0],t[1],t[2]+state.height];
+        write_number_field(api,pos,key,written_pos[2]);
+        write_number_field(api,target,key,written_target[2]);
+        unsafe { refresh(camera); }
+        state.applied = Some(CampApplied {
+            pos:pos as usize,target:target as usize,base_pos:p,base_target:t,written_pos,written_target
+        });
+    }
+    PLACE_CAMERA_STATE.with(|s|s.set(state));
+    Some(())
+}
 
 // GridGameMode.updateDrag uses currentDist only while the vanilla zoom
 // travel speed is nonzero (or the game's dev freeCam is on). XY keyboard
