@@ -32,6 +32,14 @@ jobs:
           $blocked = $false
           try { [SeptellePak]::Patch($sample) } catch { $blocked = $true }
           if (-not $blocked) { throw 'Duplicate patch accepted' }
+          $menu = (Resolve-Path menu.pak).Path
+          $length = (Get-Item $menu).Length
+          [SeptellePak]::Patch4($menu)
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($menu))
+          if ($length -ne (Get-Item $menu).Length -or !$text.Contains('pmMenu4:true')) { throw 'Menu patch failed' }
+          foreach ($path in 'Crime','Knowledge','Trade','Might') {
+            if (!$text.Contains("if(world.pm$path)") -or !$text.Contains("world.pm$path=false") -or !$text.Contains("Dialog.${path}Path1MissionDesc1,Place.")) { throw "Missing $path" }
+          }
       - run: cargo +stable build --release --locked -p wartales-hideui-proxy-dinput8
       - name: Package separate combined test
         shell: pwsh
@@ -43,6 +51,6 @@ jobs:
           Get-FileHash package/dinput8.dll -Algorithm SHA256
       - uses: actions/upload-artifact@v4
         with:
-          name: Wartales-Photomode-DevMenu-Combined-Test
+          name: Wartales-Photomode-DevMenu-Combined-Test-4
           path: package/
           if-no-files-found: error

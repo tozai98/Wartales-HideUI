@@ -110,7 +110,44 @@ public static class SeptellePak {
         foreach(string t in tokens) if(!s.Contains(t)) throw new Exception("Missing Septelle dependency: "+t);
     }
     // Called only on a temporary copy. All offsets are read from this archive.
-    public static void Patch(string file) {
+    public static void Patch(string file) { Apply(file,false); }
+    public static void Patch4(string file) { Apply(file,true); }
+    static string AddRequests(string s) {
+        const string prefix="world = {";
+        const string fields="pmMenu4:true,pmCrime:false,pmKnowledge:false,pmTrade:false,pmMight:false,";
+        if(!s.StartsWith(prefix) || s.Contains("pmMenu4")) throw new Exception("Unexpected World.hx");
+        int end=s.IndexOf("pathCrime1Started",StringComparison.Ordinal);
+        string part=s.Substring(prefix.Length,end-prefix.Length);
+        string packed=fields+part.Replace(" : ",":");
+        if(packed.Length>part.Length) throw new Exception("World.hx size changed.");
+        return prefix+packed.PadRight(part.Length)+s.Substring(end);
+    }
+    static string MenuWorld(string w) {
+        const string anchor="/*if (hasPathCrime(3) && !vars.crimePath1Started)";
+        int i=w.IndexOf(anchor,StringComparison.Ordinal);
+        int tail=w.IndexOf("//function onInit(){",i,StringComparison.Ordinal);
+        int end=w.IndexOf("//}",tail,StringComparison.Ordinal);
+        if(tail-i<1000 || end-tail<700 || end-i>4300) throw new Exception("Unexpected manager layout.");
+        string body=w.Substring(i,tail-i);
+        Require(body,"function onDelayed","world.pathTrade1TiltrenDone","world.dragonBonesStart","world.pathMight1Accepted");
+        Require(w,"TradePath1MissionDesc1","MightPath1MissionDesc1","KnowledgePath1MissionDesc1");
+        string[] paths={"Crime","Knowledge","Trade","Might"};
+        string[] places={"BorderGosenberg","BorderEdoran","T1","T3"};
+        string[] endings={"Ended","End","End","Done"};
+        var b=new StringBuilder();
+        for(int j=0;j<4;j++) {
+            string path=paths[j], key="world.path"+path+"1", req="world.pm"+path;
+            string local="vars."+Char.ToLowerInvariant(path[0])+path.Substring(1)+"Path1Started";
+            b.Append("if("+req+"){if(!"+local+"&&!"+key+"Started&&!"+key+"Accepted&&!"+key+endings[j]+"){"+
+                key+"Started=true;startMissionPlace(Dialog."+path+"Path1MissionDesc1,Place."+places[j]+");"+local+"=true;}"+req+"=false;}\n");
+        }
+        // Keep all active handlers, reclaim only the obsolete commented blocks.
+        b.Append(Regex.Replace(body,@"/\*.*?\*/","",RegexOptions.Singleline));
+        int length=end+3-i;
+        if(b.Length>length) throw new Exception("Quest manager size mismatch.");
+        return w.Remove(i,length).Insert(i,b.ToString().PadRight(length));
+    }
+    static void Apply(string file,bool menu) {
         using(var r=new BinaryReader(File.Open(file,FileMode.Open,FileAccess.ReadWrite,FileShare.None))) {
             if(r.ReadUInt32()!=0x004b4150) throw new Exception("Unsupported res.pak header.");
             long limit=r.ReadUInt32();
@@ -128,6 +165,14 @@ public static class SeptellePak {
             Require(get("content/systemic/npcs.prefab"),"PatrolGuardLeader","MilitiaGuardLeader");
             Require(d,"CrimePath1NotifLieutenant","PathCrimeM1","RecipeOilProcPoison1","OilProcPoison1");
             string newWorld=PatchWorld(w), newItems=PatchItems(d);
+            if(menu) {
+                const string hx="content/script/World.hx";
+                Require(get(Tiltren+"EdoranBorderPost.prefab"),"pathKnowledge1Started");
+                Require(get("content/regions/Alazar_Aneding/Towns/T1/T1Tavern.l3d"),"pathTrade1Started");
+                Require(get("content/regions/Gosenberg_1/Towns/T3/T3Tavern.prefab"),"pathMight1Started");
+                newWorld=MenuWorld(w);
+                Replace(r,files[hx],AddRequests(get(hx)),hx);
+            }
             Replace(r,files[World],newWorld,World);
             Replace(r,files["data.cdb"],newItems,"data.cdb");
         }
@@ -139,8 +184,8 @@ try {
     if (-not (Test-Path -LiteralPath $base -PathType Leaf)) { throw 'Copy these files into the Wartales installation folder containing hlboot.dat.' }
     $currentHash = (Get-FileHash -LiteralPath $base -Algorithm SHA256).Hash
     if ($currentHash -notin @($originalHash,$checkboxHash,$existingHash,$combinedCheckboxHash,$combinedExistingHash,$test1CheckboxHash,$test1ExistingHash)) { throw 'Unsupported game build or another bytecode mod is installed. No files changed. If you have just updated Wartales, verify game files through Steam before retrying.' }
-    Write-Host 'Wartales - Photomode #68 + DevMenu v0.18 (Combined Test 3)'
-    Write-Host 'Options 1 and 2 enable Septelle on world initialization and add ten armour layers to Ctrl+I.'
+    Write-Host 'Wartales - Photomode #68 + DevMenu v0.18 (Combined Test 4)'
+    Write-Host 'Options 1 and 2 enable the Ctrl+F11 quest menu and add ten armour layers to Ctrl+I.'
     Write-Host 'Options 3 to 5 restore the Test 3 resource backup when present. Saves are not rolled back.'
     Write-Host '1 - Install combined test (new-game checkbox)'
     Write-Host '2 - Install combined test (always enabled; single-player only)'
@@ -209,7 +254,12 @@ try {
             [SeptellePak]::Patch($pakTemp)
             $modHash = (Get-FileHash -LiteralPath $pakTemp).Hash
             if ($cleanHash -eq '0A3C3A995F21B8409C627013E9EAA420C27669A9EE01E7D2E318B61FEBD368FD' -and $modHash -ne 'B68CAE949763C14C2EF45F51573E2E88C609367A622A1466686D6C5AF1921E02') { throw 'Archive output hash mismatch.' }
-            if ($pakHash -notin @($cleanHash,$modHash)) { throw 'res.pak has changed since Test 3 was installed. Backup retained. Refusing to overwrite an update or another mod.' }
+            $legacyHash = $modHash
+            [IO.File]::Copy($source,$pakTemp,$true)
+            if ((Get-FileHash -LiteralPath $pakTemp).Hash -ne $cleanHash) { throw 'Archive copy mismatch.' }
+            [SeptellePak]::Patch4($pakTemp)
+            $modHash = (Get-FileHash -LiteralPath $pakTemp).Hash
+            if ($pakHash -notin @($cleanHash,$modHash,$legacyHash)) { throw 'res.pak has changed since the test was installed. Backup retained. Refusing to overwrite an update or another mod.' }
             $targetPak = if ($install) { $modHash } else { $cleanHash }
             $swapPak = $targetPak -ne $pakHash
             if ($swapPak -and -not $install) {
@@ -247,9 +297,9 @@ try {
     if ($hlChanged) { Remove-Item -LiteralPath $rollback -ErrorAction SilentlyContinue }
     if ($pakChanged -and $hasBackup) { Remove-Item -LiteralPath $pakRoll -ErrorAction SilentlyContinue }
     if ($install) {
-        Write-Host 'Test 3 installed. Ctrl+I includes ten extra armour layers. Check the Gosenberg border in Tiltren for Septelle''s mission.' -ForegroundColor Green
+        Write-Host 'Test 4 installed. Ctrl+I includes ten extra armour layers. Ctrl+F11 selects quests on the world map. Save and reload after choosing.' -ForegroundColor Green
     } else {
-        Write-Host 'Test 3 resources removed. Selected bytecode verified. Save progress and DLL are unchanged.' -ForegroundColor Green
+        Write-Host 'Test 4 resources removed. Selected bytecode verified. Save progress and DLL are unchanged.' -ForegroundColor Green
     }
     Write-Host 'Original backups retained.'
 } catch {

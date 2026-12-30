@@ -40,3 +40,10 @@ pathlib.Path('sample.pak').write_bytes(pack())
 files[world]=files[world].replace(old,start.ljust(len(old)))
 files['data.cdb']=files['data.cdb'].replace(': true',':false',10)
 pathlib.Path('expected.pak').write_bytes(pack())
+files[world]=files[world].replace(start.ljust(len(old)),old)+' TradePath1MissionDesc1 MightPath1MissionDesc1 KnowledgePath1MissionDesc1 world.pathTrade1TiltrenDone world.dragonBonesStart world.pathMight1Accepted '+(' '*950)+'} function onDelayed(){} //function onInit(){'+(' '*1200)+'//}'
+files['content/script/World.hx']='world = {'+' : '*100+files['content/script/World.hx']
+files[root+'EdoranBorderPost.prefab']='pathKnowledge1Started'
+files['content/regions/Alazar_Aneding/Towns/T1/T1Tavern.l3d']='pathTrade1Started'
+files['content/regions/Gosenberg_1/Towns/T3/T3Tavern.prefab']='pathMight1Started'
+files['data.cdb']=files['data.cdb'].replace(':false',': true')
+pathlib.Path('menu.pak').write_bytes(pack())
