@@ -38,7 +38,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, TranslateMessage, MSG, WM_HOTKEY,
+    DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+    TranslateMessage, MSG, WM_HOTKEY,
 };
 
 const HOTKEY_ID: i32 = 0x5754;
@@ -47,6 +48,10 @@ const PREVIEW_HOTKEY_ID: i32 = 0x5756;
 const VK_F7: u32 = 0x76;
 const VK_F6: u32 = 0x75;
 const LARGE_PREVIEW_HOTKEY_ID: i32 = 0x5757;
+const TOMB_LIGHT_UP_HOTKEY_ID: i32 = 0x5758;
+const TOMB_LIGHT_DOWN_HOTKEY_ID: i32 = 0x5759;
+const VK_NUMPAD_MULTIPLY: u32 = 0x6A;
+const VK_NUMPAD_DIVIDE: u32 = 0x6F;
 // 0 = no request, 1 = portrait (F6), 2 = wide (F7).
 static LARGE_PREVIEW_PENDING: AtomicUsize = AtomicUsize::new(0);
 const VK_F8: u32 = 0x77;
@@ -503,7 +508,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa December 22 compatibility (F6/F7/F8/F10)");
+    log_line("worker thread started | Photo Mode Fardensa December 30 tomb lighting test (F6/F7/F8/F10, Num*/Num/)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -535,6 +540,14 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
         null_mut(), LARGE_PREVIEW_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_F6,
     ) != 0;
     log_line(if large_preview_hotkey_ok { "registered F6 portrait character viewer" } else { "could not register F6 portrait character viewer" });
+    let tomb_up_ok = hotkey.virtual_key != VK_NUMPAD_MULTIPLY && RegisterHotKey(
+        null_mut(), TOMB_LIGHT_UP_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_NUMPAD_MULTIPLY,
+    ) != 0;
+    let tomb_down_ok = hotkey.virtual_key != VK_NUMPAD_DIVIDE && RegisterHotKey(
+        null_mut(), TOMB_LIGHT_DOWN_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_NUMPAD_DIVIDE,
+    ) != 0;
+    log_line(if tomb_up_ok { "registered Num* tomb light increase" } else { "could not register Num* tomb light increase" });
+    log_line(if tomb_down_ok { "registered Num/ tomb light decrease" } else { "could not register Num/ tomb light decrease" });
     match resolve_hashlink() {
         Ok(api) => {
             let _ = hashes(api);
@@ -545,6 +558,27 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
 
     let mut msg: MSG = zeroed();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        if msg.message == WM_HOTKEY && (msg.wParam == TOMB_LIGHT_UP_HOTKEY_ID as usize
+            || msg.wParam == TOMB_LIGHT_DOWN_HOTKEY_ID as usize) {
+            // The registered hotkeys are global; only accept changes while
+            // Wartales is the foreground process.
+            let window = GetForegroundWindow();
+            let mut pid = 0u32;
+            if window.is_null() || GetWindowThreadProcessId(window, &mut pid) == 0
+                || pid != GetCurrentProcessId() { continue; }
+            let step = if msg.wParam == TOMB_LIGHT_UP_HOTKEY_ID as usize { 1 } else { -1 };
+            match resolve_hashlink().and_then(ensure_tomb_light_render_detour) {
+                Ok(()) => {
+                    let limit = TOMB_LIGHT_LEVELS.len() as isize - 1;
+                    let _ = TOMB_LIGHT_PENDING.fetch_update(
+                        Ordering::AcqRel, Ordering::Acquire,
+                        |v| Some((v + step).clamp(-limit, limit)),
+                    );
+                }
+                Err(err) => log_line(&format!("tomb light unavailable: {err}")),
+            }
+            continue;
+        }
         if msg.message == WM_HOTKEY && (msg.wParam == LARGE_PREVIEW_HOTKEY_ID as usize
             || msg.wParam == PREVIEW_HOTKEY_ID as usize) {
             let mode=if msg.wParam == PREVIEW_HOTKEY_ID as usize {2usize}else{1usize};
@@ -653,12 +687,171 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
         DispatchMessageW(&msg);
     }
 
+    if tomb_up_ok { UnregisterHotKey(null_mut(), TOMB_LIGHT_UP_HOTKEY_ID); }
+    if tomb_down_ok { UnregisterHotKey(null_mut(), TOMB_LIGHT_DOWN_HOTKEY_ID); }
     if large_preview_hotkey_ok { UnregisterHotKey(null_mut(), LARGE_PREVIEW_HOTKEY_ID); }
     if preview_hotkey_ok { UnregisterHotKey(null_mut(), PREVIEW_HOTKEY_ID); }
     if fog_hotkey_ok { UnregisterHotKey(null_mut(), FOG_HOTKEY_ID); }
     UnregisterHotKey(null_mut(), HOTKEY_ID);
     log_line("worker thread stopped");
     0
+}
+
+// Tomb photography: enlarge only the existing mouse-following light,
+// and only for the duration of a render. Never alter torch inventory,
+// cursorLightMaxPower, currentIntensity, or save-game data.
+const TOMB_LIGHT_LEVELS: [f64; 9] = [1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0];
+static TOMB_LIGHT_PENDING: AtomicIsize = AtomicIsize::new(0);
+static ORIGINAL_TOMB_GAME_RENDER: AtomicIsize = AtomicIsize::new(0);
+static TOMB_SCALE_SETTERS: OnceLock<[usize; 3]> = OnceLock::new();
+type TombGameRenderFn = unsafe extern "system" fn(*mut VDynamic, *mut VDynamic);
+type TombScaleSetter = unsafe extern "system" fn(*mut VDynamic, f64) -> f64;
+
+#[derive(Clone, Copy)]
+struct TombLightState {
+    mode: usize,
+    level: usize,
+    light: usize,
+    reported_failure: bool,
+}
+impl TombLightState {
+    const EMPTY: Self = Self { mode: 0, level: 0, light: 0, reported_failure: false };
+}
+thread_local! {
+    static TOMB_LIGHT_STATE: Cell<TombLightState> = const { Cell::new(TombLightState::EMPTY) };
+    static TOMB_RENDER_RUNNING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn ensure_tomb_light_render_detour(api: &HashLinkApi) -> Result<(), String> {
+    if ORIGINAL_TOMB_GAME_RENDER.load(Ordering::Acquire) != 0 { return Ok(()); }
+    let rt = find_runtime_context(api)?;
+    let mut setters = [0usize; 3];
+    for (i, name) in ["set_scaleX", "set_scaleY", "set_scaleZ"].into_iter().enumerate() {
+        setters[i] = find_method_site_from_metadata(&rt, "h3d.scene.Object", name)
+            .ok_or_else(|| format!("h3d.scene.Object.{name} not found"))?.start;
+    }
+    let _ = TOMB_SCALE_SETTERS.set(setters);
+    let site = find_method_site_from_metadata(&rt, "Game", "render")
+        .ok_or_else(|| "Game.render not found".to_string())?;
+    // Use the checked trampoline installer, which publishes the original
+    // pointer before resuming the game threads.
+    install_checked_map_detour(site.start, tomb_game_render_detour as *const c_void,
+        &ORIGINAL_TOMB_GAME_RENDER)?;
+    log_line("tomb light: installed isolated Game.render hook");
+    Ok(())
+}
+
+fn current_tomb_mode(api: &HashLinkApi, game: *mut VDynamic) -> Option<*mut VDynamic> {
+    let mode = dyn_get_object(api, game, hash(api, "mode"), "mode")?;
+    type_inherits_named(unsafe { (*mode).t }, "world.Ruins").then_some(mode)
+}
+
+struct TombLightSnapshot {
+    mode: *mut VDynamic,
+    light: *mut VDynamic,
+    scale: [f64; 3],
+    power: f64,
+}
+
+fn tomb_light_snapshot(api: &HashLinkApi, mode: *mut VDynamic) -> Option<TombLightSnapshot> {
+    let light = dyn_get_object(api, mode, hash(api, "cursorLight"), "cursorLight")?;
+    let ty = unsafe { (*light).t };
+    // These are the PBR light types whose range is derived from the
+    // object scale. Do not accidentally scale unrelated scene objects.
+    if !type_inherits_named(ty, "h3d.scene.pbr.PointLight")
+        && !type_inherits_named(ty, "h3d.scene.pbr.SpotLight") { return None; }
+    let scale = [
+        preview_number(api, light, "scaleX")?,
+        preview_number(api, light, "scaleY")?,
+        preview_number(api, light, "scaleZ")?,
+    ];
+    let power = preview_number(api, light, "power")?;
+    if !scale.iter().all(|v| v.abs() > 0.000001 && v.abs() < 100000.0) || power < 0.0 {
+        return None;
+    }
+    Some(TombLightSnapshot { mode, light, scale, power })
+}
+
+fn tomb_write_scale(light: *mut VDynamic, setters: &[usize; 3], scale: [f64; 3]) {
+    // Use the real scene-object setters so the renderer recomputes
+    // the absolute transform and the light's effective range.
+    for (addr, value) in setters.iter().copied().zip(scale) {
+        let set: TombScaleSetter = unsafe { std::mem::transmute(addr) };
+        unsafe { set(light, value); }
+    }
+}
+
+unsafe extern "system" fn tomb_game_render_detour(game: *mut VDynamic, engine: *mut VDynamic) {
+    let addr = ORIGINAL_TOMB_GAME_RENDER.load(Ordering::Acquire);
+    if addr == 0 { return; }
+    let original: TombGameRenderFn = std::mem::transmute(addr);
+    if TOMB_RENDER_RUNNING.with(|running| running.replace(true)) {
+        original(game, engine);
+        return;
+    }
+    let delta = TOMB_LIGHT_PENDING.swap(0, Ordering::AcqRel);
+    let mut state = TOMB_LIGHT_STATE.with(Cell::get);
+    let snapshot = (|| -> Option<TombLightSnapshot> {
+        if state.mode == 0 && delta == 0 { return None; }
+        let api = HASHLINK.get()?;
+        let Some(mode) = current_tomb_mode(api, game) else {
+            if state.level != 0 { log_line("tomb light: restored normal radius on exit"); }
+            if delta != 0 { log_line("tomb light: ignored outside a tomb"); }
+            state = TombLightState::EMPTY;
+            return None;
+        };
+        if state.mode != mode as usize {
+            state = TombLightState { mode: mode as usize, ..TombLightState::EMPTY };
+        }
+        let previous_level = state.level;
+        state.level = (state.level as isize + delta)
+            .clamp(0, TOMB_LIGHT_LEVELS.len() as isize - 1) as usize;
+        let factor = TOMB_LIGHT_LEVELS[state.level];
+        if delta != 0 {
+            log_line(&format!("tomb light: level {}/{} radius {:.1}x",
+                state.level + 1, TOMB_LIGHT_LEVELS.len(), factor));
+        }
+        if state.level == 0 {
+            state = TombLightState::EMPTY;
+            return None;
+        }
+        let Some(snap) = tomb_light_snapshot(api, mode) else {
+            if !state.reported_failure || delta != 0 {
+                log_line("tomb light: waiting for compatible cursorLight");
+                state.reported_failure = true;
+            }
+            return None;
+        };
+        let setters = TOMB_SCALE_SETTERS.get()?;
+        if state.light != snap.light as usize || state.reported_failure || previous_level != state.level {
+            log_line(&format!("tomb light: applying radius {:.1}x to cursorLight, original scale {:?}, power {:.3}",
+                factor, snap.scale, snap.power));
+        }
+        state.light = snap.light as usize;
+        state.reported_failure = false;
+        // A modest power boost compensates for the larger falloff range.
+        // Preserve the game's own fade (zero power stays zero).
+        let power = snap.power * factor.sqrt().min(2.5);
+        let scale = snap.scale.map(|value| value * factor);
+        if !power.is_finite() || !scale.iter().all(|v| v.is_finite()) { return None; }
+        tomb_write_scale(snap.light, setters, scale);
+        write_number_field(api, snap.light, hash(api, "power"), power);
+        Some(snap)
+    })();
+    TOMB_LIGHT_STATE.with(|cell| cell.set(state));
+    original(game, engine);
+    if let Some(snap) = snapshot {
+        if let (Some(api), Some(setters)) = (HASHLINK.get(), TOMB_SCALE_SETTERS.get()) {
+            // The game still owns the object. Restore it only if the
+            // active ruin and its exact light identity remain unchanged.
+            if current_tomb_mode(api, game) == Some(snap.mode)
+                && dyn_get_object(api, snap.mode, hash(api, "cursorLight"), "cursorLight") == Some(snap.light) {
+                tomb_write_scale(snap.light, setters, snap.scale);
+                write_number_field(api, snap.light, hash(api, "power"), snap.power);
+            }
+        }
+    }
+    TOMB_RENDER_RUNNING.with(|running| running.set(false));
 }
 
 unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
