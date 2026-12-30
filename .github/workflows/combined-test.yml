@@ -1,0 +1,34 @@
+name: Photomode + DevMenu combined test
+on:
+  push:
+    branches: [combined-devmenu-photomode-test]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - name: Validate PowerShell installer syntax
+        shell: powershell
+        run: |
+          $tokens = $null
+          $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'combined/Wartales-Combined-Test.ps1').Path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) { $errors | Out-String | Write-Error; exit 1 }
+      - run: cargo +stable build --release --locked -p wartales-hideui-proxy-dinput8
+      - name: Package separate combined test
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path package -Force | Out-Null
+          Copy-Item target/release/dinput8.dll package/
+          Copy-Item combined/Wartales-Combined-Test.ps1,combined/Wartales-Combined-Test.cmd,combined/README.txt,LICENSE package/
+          Get-ChildItem package | Select-Object Name, Length
+          Get-FileHash package/dinput8.dll -Algorithm SHA256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Wartales-Photomode-DevMenu-Combined-Test
+          path: package/
+          if-no-files-found: error

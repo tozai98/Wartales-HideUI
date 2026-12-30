@@ -279,7 +279,8 @@ static HLB7_BUILDS: [Hlb7Build;3] = [
     },
     // December 22 game update: disk and live HLB7 header agree.
     Hlb7Build {
-        file_sizes: &[21735557],
+        // Vanilla, DevMenu v0.18 and combined hidden-inventory variants.
+        file_sizes: &[21735557, 21736738, 21736798],
         build_id: [0xfd,0xd1,0x08,0x08,0x9e,0x17,0x46,0x05,0x07,0xfa,0xa7,0x8f,0xe9,0x38,0x94,0x31],
         counts: [1763,458,91712,0,54151,39736,613,62558,32633,61608],
         game_update: 4469, minimap_init: 17596, preview_resize: 29275,
@@ -506,7 +507,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa camera reset edge and PlaceView vertical translation; tomb exit arrows and directional lighting (F6/F7/F8/F10, Num/)");
+    log_line("worker thread started | Combined Test 1: Photo Mode #68 + DevMenu v0.18; Num/ shared by active Photo Mode and native console");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -538,10 +539,10 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
         null_mut(), LARGE_PREVIEW_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_F6,
     ) != 0;
     log_line(if large_preview_hotkey_ok { "registered F6 portrait character viewer" } else { "could not register F6 portrait character viewer" });
-    let tomb_ambient_ok = hotkey.virtual_key != VK_NUMPAD_DIVIDE && RegisterHotKey(
-        null_mut(), TOMB_AMBIENT_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_NUMPAD_DIVIDE,
-    ) != 0;
-    log_line(if tomb_ambient_ok { "registered Num/ directional tomb light 8-direction cycle" } else { "could not register Num/ directional tomb light cycle" });
+    // DevMenu uses the native Num/ key to open its console.
+    // Leave the key unregistered until Photo Mode is requested.
+    let mut tomb_ambient_ok = false;
+    log_line("Num/: reserved for native DevMenu console outside Photo Mode");
     match resolve_hashlink() {
         Ok(api) => {
             let _ = hashes(api);
@@ -667,6 +668,19 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                             VISUAL_FOG_DISABLED.store(false, Ordering::Release);
                         }
                         REQUESTED_HIDDEN.store(requested, Ordering::Relaxed);
+                        if requested && !tomb_ambient_ok && hotkey.virtual_key != VK_NUMPAD_DIVIDE {
+                            tomb_ambient_ok = RegisterHotKey(
+                                null_mut(), TOMB_AMBIENT_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_NUMPAD_DIVIDE,
+                            ) != 0;
+                            log_line(if tomb_ambient_ok { "Num/: registered Photo Mode tomb lighting" } else { "Num/: could not register tomb lighting" });
+                        } else if !requested && tomb_ambient_ok {
+                            if UnregisterHotKey(null_mut(), TOMB_AMBIENT_HOTKEY_ID) != 0 {
+                                tomb_ambient_ok = false;
+                                log_line("Num/: released to native DevMenu console");
+                            } else {
+                                log_line("Num/: failed to release tomb lighting hotkey");
+                            }
+                        }
                         if !requested { TOMB_AMBIENT_PENDING.store(0, Ordering::Release); }
                         PENDING_TOGGLE.store(true, Ordering::Release);
                         TITLE_TOGGLE_GENERATION.fetch_add(1, Ordering::AcqRel);
