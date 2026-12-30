@@ -506,7 +506,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa December 30 tomb ambient lighting test (F6/F7/F8/F9/F10)");
+    log_line("worker thread started | Photo Mode Fardensa December 30 dim tomb ambient lighting (F6/F7/F8/F9/F10)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -682,7 +682,9 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
 
 // Tomb photography: enable the PBR renderer's global image-based lighting
 // for the active tomb. No changes to cursorLight, torches, or exploration.
-const TOMB_AMBIENT_POWER: f64 = 1.75;
+// Cave-like low ambient illumination. The renderer squares this value,
+// so 0.90 produces approximately 26% of the previous test's irradiance.
+const TOMB_AMBIENT_POWER: f64 = 0.90;
 static TOMB_AMBIENT_PENDING: AtomicBool = AtomicBool::new(false);
 static ORIGINAL_TOMB_AMBIENT_RENDER: AtomicIsize = AtomicIsize::new(0);
 static TOMB_DEFAULT_ENV_LOOKUP: OnceLock<(usize, usize)> = OnceLock::new();
