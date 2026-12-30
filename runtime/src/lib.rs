@@ -280,7 +280,7 @@ static HLB7_BUILDS: [Hlb7Build;3] = [
     // December 22 game update: disk and live HLB7 header agree.
     Hlb7Build {
         // Vanilla, DevMenu v0.18 and combined hidden-inventory variants.
-        file_sizes: &[21735557, 21736738, 21736798],
+        file_sizes: &[21735557, 21736738, 21736798, 21736883],
         build_id: [0xfd,0xd1,0x08,0x08,0x9e,0x17,0x46,0x05,0x07,0xfa,0xa7,0x8f,0xe9,0x38,0x94,0x31],
         counts: [1763,458,91712,0,54151,39736,613,62558,32633,61608],
         game_update: 4469, minimap_init: 17596, preview_resize: 29275,
@@ -507,7 +507,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Combined Test 1: Photo Mode #68 + DevMenu v0.18; Num/ shared by active Photo Mode and native console");
+    log_line("worker thread started | Combined Test 2: Photo Mode #68 + DevMenu v0.18; Num/ shared by active Photo Mode and native console");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {

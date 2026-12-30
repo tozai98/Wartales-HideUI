@@ -2,8 +2,10 @@ $ErrorActionPreference = 'Stop'
 $originalHash = '390D66628B94624EE72FA6D18AD8F47930ABD9FC2538D188EA4EE1CB24512E0E'
 $checkboxHash = '2132E8DD1DC6B46FB11962875078AFB9B4DCFAD2B3D4069F6DF1DCCD841E8B8B'
 $existingHash = '20552691B6C9FAA59E1E4801A78272A1DD14D7998D00EB6C6ED0FC71A2A58326'
-$combinedCheckboxHash = 'A593A475BEB43C64EB32C7214A5A4EF1F062EA82526642930B72BD9AA23A4FEF'
-$combinedExistingHash = 'FF1ABBEB102C7F793D00DDE3E68AD73945C5F1878D71A739A70E6D837DA2E87B'
+$combinedCheckboxHash = '9AAAFB951C1FA6300056BE1658123B1B069CAA785A02815F9E5B00F48F4FA95B'
+$combinedExistingHash = '5D64F83E40637F6CBA8AB8FBADA4475F2939B144E9D03783ADBC665A6FD8AB0D'
+$test1CheckboxHash = 'A593A475BEB43C64EB32C7214A5A4EF1F062EA82526642930B72BD9AA23A4FEF'
+$test1ExistingHash = 'FF1ABBEB102C7F793D00DDE3E68AD73945C5F1878D71A739A70E6D837DA2E87B'
 $base = Join-Path $PSScriptRoot 'hlboot.dat'
 $backup = Join-Path $PSScriptRoot 'hlboot.dat.devmenu.390d66628b94.bak'
 function Hash-Bytes([byte[]]$data) {
@@ -22,83 +24,53 @@ function Replace-Block([byte[]]$data, [int]$start, [int]$oldLength, [byte[]]$rep
     [Array]::Copy($data, ($start + $oldLength), $result, ($start + $replacement.Length), ($data.Length - $start - $oldLength))
     return ,$result
 }
-# Only the hidden-inventory filter is changed; offsets refer to verified DevMenu v0.18 output.
+# Dedicated cut-only inventory and search label; offsets refer to verified DevMenu v0.18 output.
 function Apply-CutDeltas([byte[]]$data) {
     $patches = @(
-        @{ Offset = 11884533; Before = 'GQ=='; After = 'KA==' }
-        @{ Offset = 11884700; Before = 'MQ=='; After = 'NA==' }
-        @{ Offset = 11884764; Before = 'LA=='; After = 'LQ8DAQsBGQ/AADyiCy0=' }
-        @{ Offset = 11884776; Before = 'Gw=='; After = 'Hg==' }
-        @{ Offset = 11884811; Before = 'JQ=='; After = 'KA==' }
-        @{ Offset = 11884879; Before = 'NQ=='; After = 'OA==' }
-        @{ Offset = 11884950; Before = 'LQ=='; After = 'OQ==' }
-        @{ Offset = 11885036; Before = 'LA=='; After = 'LQ8MAQsBGQ/AADyiCy0PCygVb0cVJhQVC0cUJhIMCkcSJhASDxoPwABnKhQQLQ==' }
-        @{ Offset = 11885048; Before = 'IQ=='; After = 'LQ==' }
-        @{ Offset = 11885116; Before = 'MQ=='; After = 'PQ==' }
-        @{ Offset = 11887953; Before = 'Yg=='; After = 'bg==' }
-        @{ Offset = 11887965; Before = 'Yg=='; After = 'PlY=' }
-        @{ Offset = 11888623; Before = 'Rg=='; After = 'SQ==' }
-        @{ Offset = 11888627; Before = 'Rg=='; After = 'SQ==' }
-        @{ Offset = 11888630; Before = 'OEY='; After = 'O0k=' }
-        @{ Offset = 11888634; Before = 'Xw=='; After = 'Yg==' }
-        @{ Offset = 11888636; Before = 'hw=='; After = 'lg==' }
-        @{ Offset = 11888639; Before = 'Yw=='; After = 'Zg==' }
-        @{ Offset = 11888641; Before = 'hw=='; After = 'lg==' }
+        @{ Offset = 11884531; Before = 'Mw=='; After = 'Nw==' }
+        @{ Offset = 11884533; Before = 'GQ=='; After = 'OA==' }
+        @{ Offset = 11884627; Before = ''; After = 'Bw0NDg==' }
+        @{ Offset = 11884630; Before = ''; After = 'AQsBGTPAADyiCw==' }
+        @{ Offset = 11884764; Before = 'LA=='; After = 'OQ==' }
+        @{ Offset = 11884766; Before = ''; After = 'Mw==' }
+        @{ Offset = 11884950; Before = 'LQ=='; After = 'Ow==' }
+        @{ Offset = 11885036; Before = ''; After = 'OQ8zEC0zDSYQDA0kEcAAb+oaD4C2EBE=' }
+        @{ Offset = 11885037; Before = ''; After = 'DwsoFW9HFSYUFQtHFCYSDApHEiYQEg8aD8AAZyoUEC0=' }
+        @{ Offset = 11885048; Before = 'IQ=='; After = 'Lw==' }
+        @{ Offset = 11885116; Before = 'MQ=='; After = 'Pw==' }
+        @{ Offset = 11886096; Before = ''; After = 'LTMOBTbAAVlCGTRDNgU2wABBVhk1QzYaNEY0NQU2wAEkChk1QzYaNEY0NQU2wACYvxk1QzYaNEY0NSQ1wAA4txoQRjQ1OgE=' }
+        @{ Offset = 11887947; Before = ''; After = 'Cg==' }
+        @{ Offset = 11887965; Before = 'Yg=='; After = 'Pl4=' }
+        @{ Offset = 11888196; Before = ''; After = 'Pg==' }
+        @{ Offset = 11888622; Before = 'GkY='; After = 'HEg=' }
+        @{ Offset = 11888626; Before = 'HkY='; After = 'IEg=' }
+        @{ Offset = 11888630; Before = 'OEY='; After = 'Okg=' }
+        @{ Offset = 11888634; Before = 'Xw=='; After = 'YQ==' }
+        @{ Offset = 11888636; Before = 'hw=='; After = 'lw==' }
+        @{ Offset = 11888639; Before = 'Yw=='; After = 'ZQ==' }
+        @{ Offset = 11888641; Before = 'hw=='; After = 'lw==' }
         @{ Offset = 11888644; Before = 'eQ=='; After = '' }
-        @{ Offset = 11888646; Before = 'hw=='; After = 'iICW' }
-        @{ Offset = 11888650; Before = 'lQ=='; After = 'pA==' }
-        @{ Offset = 11888652; Before = 'BQ=='; After = 'FA==' }
-        @{ Offset = 11888656; Before = 'mg=='; After = 'qQ==' }
-        @{ Offset = 11888658; Before = 'BQ=='; After = 'FA==' }
-        @{ Offset = 11888662; Before = 'rg=='; After = 'vQ==' }
-        @{ Offset = 11888664; Before = 'VA=='; After = 'Yw==' }
-        @{ Offset = 11888668; Before = 'uQ=='; After = 'yA==' }
-        @{ Offset = 11888670; Before = 'wA=='; After = 'zw==' }
-        @{ Offset = 11888674; Before = 'zIDzgKeA/Q=='; After = '2w==' }
-        @{ Offset = 11888682; Before = 'BA=='; After = 'Ag==' }
-        @{ Offset = 11888686; Before = 'EA=='; After = 'DA==' }
-        @{ Offset = 11888688; Before = 'Jg=='; After = 'Ew==' }
-        @{ Offset = 11888692; Before = 'MA=='; After = 'Hw==' }
-        @{ Offset = 11888694; Before = 'Nw=='; After = 'NQ==' }
-        @{ Offset = 11888698; Before = 'Sg=='; After = 'Pw==' }
-        @{ Offset = 11888700; Before = 'VA=='; After = 'Rg==' }
-        @{ Offset = 11888704; Before = 'YA=='; After = 'WQ==' }
-        @{ Offset = 11888706; Before = 'lQ=='; After = 'Yw==' }
-        @{ Offset = 11888710; Before = 'aw=='; After = 'bw==' }
-        @{ Offset = 11888712; Before = 'cg=='; After = 'pA==' }
-        @{ Offset = 11888716; Before = 'fg=='; After = 'eg==' }
-        @{ Offset = 11888718; Before = 'lQ=='; After = 'gQ==' }
-        @{ Offset = 11888722; Before = 'iw=='; After = 'jQ==' }
-        @{ Offset = 11888724; Before = 'lQ=='; After = 'pA==' }
-        @{ Offset = 11888728; Before = ''; After = 'moE=' }
-        @{ Offset = 11888729; Before = 'gb8='; After = '' }
-        @{ Offset = 11888734; Before = 'vg=='; After = 'sw==' }
-        @{ Offset = 11888736; Before = 'vw=='; After = 'zg==' }
-        @{ Offset = 11888740; Before = ''; After = 'zYE=' }
-        @{ Offset = 11888741; Before = 'gek='; After = '' }
-        @{ Offset = 11888746; Before = '6A=='; After = '3Q==' }
-        @{ Offset = 11888748; Before = '6Q=='; After = '+A==' }
-        @{ Offset = 11888752; Before = '9YMF'; After = '94H4' }
-        @{ Offset = 11888758; Before = 'AoKA'; After = 'BIMU' }
-        @{ Offset = 11888764; Before = 'EA=='; After = 'EQ==' }
-        @{ Offset = 11888766; Before = 'HA=='; After = 'jw==' }
-        @{ Offset = 11888770; Before = 'KQ=='; After = 'Hw==' }
-        @{ Offset = 11888772; Before = 'NQ=='; After = 'Kw==' }
-        @{ Offset = 11888776; Before = 'Qg=='; After = 'OA==' }
-        @{ Offset = 11888778; Before = 'Tg=='; After = 'RA==' }
-        @{ Offset = 11888782; Before = 'Ww=='; After = 'UQ==' }
-        @{ Offset = 11888784; Before = 'Zw=='; After = 'XQ==' }
-        @{ Offset = 11888788; Before = 'dA=='; After = 'ag==' }
-        @{ Offset = 11888790; Before = 'gA=='; After = 'dg==' }
-        @{ Offset = 11888794; Before = 'jA=='; After = '' }
-        @{ Offset = 11888796; Before = 'BQ=='; After = 'go8=' }
-        @{ Offset = 11888800; Before = 'moKr'; After = 'm4MU' }
-        @{ Offset = 11888806; Before = 'uA=='; After = 'qQ==' }
-        @{ Offset = 11888808; Before = 'yQ=='; After = 'ug==' }
-        @{ Offset = 11888812; Before = '1g=='; After = 'xw==' }
-        @{ Offset = 11888814; Before = '5w=='; After = '2A==' }
-        @{ Offset = 11888818; Before = '9A=='; After = '5YL2gKc=' }
-        @{ Offset = 11888820; Before = 'BQ=='; After = 'A4MU' }
+        @{ Offset = 11888646; Before = 'hw=='; After = 'iYCX' }
+        @{ Offset = 11888650; Before = 'lQ=='; After = 'pQ==' }
+        @{ Offset = 11888652; Before = 'BQ=='; After = 'JA==' }
+        @{ Offset = 11888656; Before = 'mg=='; After = 'qg==' }
+        @{ Offset = 11888658; Before = 'BQ=='; After = 'JA==' }
+        @{ Offset = 11888662; Before = 'rg=='; After = 'vg==' }
+        @{ Offset = 11888664; Before = ''; After = 'ZICngMmA0ICngNyBA4CngQ2BFICngSCBNoCngUCBR4CngVqBZICngXCBtICngXuBkYCngZ2BtICngaqBtICngcOB3oCngd2B3oCnge2CCICnggeCCICnghSDJICngiGCn4Cngi+CO4CngkiC' }
+        @{ Offset = 11888667; Before = 'gLmAwICngMyA84CngP2BBICngRCBJoCngTCBN4CngUqBVICngWCBlYCngWuBcoCngX6BlYCngYuBlYCngaSBv4Cngb6Bv4Cngc6B6YCngeiB6YCngfWDBQ=='; After = 'gmGCbQ==' }
+        @{ Offset = 11888758; Before = 'Ag=='; After = 'eg==' }
+        @{ Offset = 11888760; Before = 'gA=='; After = 'hg==' }
+        @{ Offset = 11888764; Before = 'EA=='; After = 'kw==' }
+        @{ Offset = 11888766; Before = 'HA=='; After = 'nw==' }
+        @{ Offset = 11888770; Before = 'KYI1'; After = 'q4Mk' }
+        @{ Offset = 11888776; Before = 'Qg=='; After = 'uQ==' }
+        @{ Offset = 11888778; Before = 'Tg=='; After = 'yg==' }
+        @{ Offset = 11888782; Before = 'Ww=='; After = '1w==' }
+        @{ Offset = 11888784; Before = 'Zw=='; After = '6A==' }
+        @{ Offset = 11888788; Before = 'dIKA'; After = '9YMG' }
+        @{ Offset = 11888793; Before = 'gow='; After = '' }
+        @{ Offset = 11888796; Before = 'BYCngpqCq4CngriCyYCngtaC54CngvQ='; After = 'Ew==' }
+        @{ Offset = 11888820; Before = 'BQ=='; After = 'JA==' }
     )
     $stream = New-Object IO.MemoryStream
     try {
@@ -122,8 +94,8 @@ function Apply-CutDeltas([byte[]]$data) {
 try {
     if (-not (Test-Path -LiteralPath $base -PathType Leaf)) { throw 'Copy these files into the Wartales installation folder containing hlboot.dat.' }
     $currentHash = (Get-FileHash -LiteralPath $base -Algorithm SHA256).Hash
-    if ($currentHash -notin @($originalHash,$checkboxHash,$existingHash,$combinedCheckboxHash,$combinedExistingHash)) { throw 'Unsupported game build or another bytecode mod is installed. No files changed. If you have just updated Wartales, verify game files through Steam before retrying.' }
-    Write-Host 'Wartales - Photomode #68 + DevMenu v0.18 (Combined Test 1)'
+    if ($currentHash -notin @($originalHash,$checkboxHash,$existingHash,$combinedCheckboxHash,$combinedExistingHash,$test1CheckboxHash,$test1ExistingHash)) { throw 'Unsupported game build or another bytecode mod is installed. No files changed. If you have just updated Wartales, verify game files through Steam before retrying.' }
+    Write-Host 'Wartales - Photomode #68 + DevMenu v0.18 (Combined Test 2)'
     Write-Host '1 - Install combined test (new-game checkbox)'
     Write-Host '2 - Install combined test (always enabled; single-player only)'
     Write-Host '3 - Restore original bytecode (Photomode only)'
@@ -196,7 +168,7 @@ try {
         '4' { Write-Host 'Success: Standalone DevMenu v0.18 checkbox bytecode restored.' -ForegroundColor Green }
         '5' { Write-Host 'Success: Standalone DevMenu v0.18 always-enabled bytecode restored.' -ForegroundColor Green }
     }
-    if ($mode -in @('1','2')) { Write-Host 'Hidden inventory: hold Ctrl+Shift+I to open; Ctrl+I opens the normal list.' }
+    if ($mode -in @('1','2')) { Write-Host 'Cut Content: hold Ctrl+Shift+I to open the cut-only inventory (no forge blueprint bundles); Ctrl+I opens the normal list.' }
     Write-Host 'Original backup retained. Start Wartales normally.'
 } catch {
     Write-Host ('Installation failed: ' + $_.Exception.Message) -ForegroundColor Red

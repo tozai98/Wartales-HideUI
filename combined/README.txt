@@ -1,9 +1,10 @@
-WARTALES - PHOTOMODE + DEVMENU - COMBINED TEST 1
+WARTALES - PHOTOMODE + DEVMENU - COMBINED TEST 2
 
 Experimental single-player build: Photomode #68 + DevMenu v0.18.
 The standalone mods and their original GitHub branches have not changed.
 The installer accepts only the verified December 22, 2026 game bytecode
 and the exact corresponding standalone or combined DevMenu variants.
+Test 1 can be upgraded directly with installation option 1 or 2.
 
 INSTALLATION
 1. Close Wartales and back up your saves. Use a disposable/copy save.
@@ -28,14 +29,18 @@ F6/F7         Existing portrait/wide character viewer.
 F8            Map reveal toggle.
 F9            Unassigned.
 Ctrl+I        Normal DevMenu inventory.
-Ctrl+Shift+I  Open extended hidden-item inventory (hold Shift until open).
+Ctrl+Shift+I  Open the separate Cut Content inventory (hold Shift until open).
               Close it and open with Ctrl+I to return to the normal list.
 
 EXPERIMENTAL HIDDEN CONTENT
-The extended inventory includes entries otherwise excluded by the game's
-hideInCheatMenu flag, provided the remaining native checks (including
-icon availability and DLC/feature access) permit them. This is not a
-general restoration of removed quests, professions, maps or assets.
+The separate Cut Content inventory includes ONLY entries excluded by the
+game's hideInCheatMenu flag, excluding forge blueprint bundles. The
+remaining native checks (including icon availability and DLC/feature
+access) still apply. The normal inventory is unchanged.
+
+Quest, NPC and location activation is planned, not implemented in Test 2.
+See CUT-CONTENT-RESEARCH.md in the GitHub branch for verified candidates
+and dependencies that still need to be tested.
 No items are added automatically. Some hidden items may be unfinished,
 nonfunctional or inappropriate for a regular save. Test on a copy only.
 
