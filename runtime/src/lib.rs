@@ -506,7 +506,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa December 30 original cave probe lighting (F6/F7/F8/F10, Num/)");
+    log_line("worker thread started | Photo Mode Fardensa December 30 directional tomb light and dynamic shadows (F6/F7/F8/F10, Num/)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -541,7 +541,7 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
     let tomb_ambient_ok = hotkey.virtual_key != VK_NUMPAD_DIVIDE && RegisterHotKey(
         null_mut(), TOMB_AMBIENT_HOTKEY_ID, MOD_NOREPEAT_FLAGS, VK_NUMPAD_DIVIDE,
     ) != 0;
-    log_line(if tomb_ambient_ok { "registered Num/ tomb ambient lighting toggle" } else { "could not register Num/ tomb ambient lighting toggle" });
+    log_line(if tomb_ambient_ok { "registered Num/ directional tomb light toggle" } else { "could not register Num/ directional tomb light toggle" });
     match resolve_hashlink() {
         Ok(api) => {
             let _ = hashes(api);
@@ -559,7 +559,7 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                 || pid != GetCurrentProcessId() { continue; }
             match resolve_hashlink().and_then(ensure_tomb_ambient_render_detour) {
                 Ok(()) => { TOMB_AMBIENT_PENDING.fetch_xor(true, Ordering::AcqRel); }
-                Err(err) => log_line(&format!("Num/ tomb ambient unavailable: {err}")),
+                Err(err) => log_line(&format!("Num/ directional tomb light unavailable: {err}")),
             }
             continue;
         }
@@ -680,193 +680,176 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
     0
 }
 
-// Tomb photography: enable the PBR renderer's global image-based lighting
-// for the active tomb. No changes to cursorLight, torches, or exploration.
-// Cave-like low ambient illumination. The renderer squares this value,
-// so 0.90 produces approximately 26% of the previous test's irradiance.
-const TOMB_AMBIENT_POWER: f64 = 0.90;
+// Tomb photography: a dedicated shadow-casting light in the active tomb.
+// Ruins.l3d contains a disabled-in-game editor directional light:
+// rotation (20.1, 32.5, -151.8) degrees, power 0.91, white.
+// Create a separate native PBR DirLight with those settings and dynamic
+// shadows. No changes to Environment, renderer indirect flags or cursor.
+const TOMB_DIR_POWER: f64 = 0.91;
+const TOMB_SHADOW_SIZE: i32 = 2048;
 static TOMB_AMBIENT_PENDING: AtomicBool = AtomicBool::new(false);
 static ORIGINAL_TOMB_AMBIENT_RENDER: AtomicIsize = AtomicIsize::new(0);
-static TOMB_DEFAULT_ENV_LOOKUP: OnceLock<(usize, usize)> = OnceLock::new();
 type TombGameRenderFn = unsafe extern "system" fn(*mut VDynamic, *mut VDynamic);
-// ObjectMap.get(map, dynamicKey) -> dynamic. The engine already caches
-// its default environment under the static h3d.scene.pbr.$Environment class.
-type TombCacheGetFn = unsafe extern "system" fn(*mut VDynamic, *mut VDynamic) -> *mut VDynamic;
+type TombAllocObj = unsafe extern "C" fn(*mut HlType) -> *mut VDynamic;
+type TombDirCtor = unsafe extern "system" fn(*mut VDynamic, *mut VDynamic, *mut VDynamic, *mut c_void);
+type TombDirRotate = unsafe extern "system" fn(*mut VDynamic, f64, f64, f64);
+type TombAddChild = unsafe extern "system" fn(*mut VDynamic, *mut VDynamic);
+type TombRemove = unsafe extern "system" fn(*mut VDynamic);
+type TombShadowMode = unsafe extern "system" fn(*mut VDynamic, *mut VDynamic) -> *mut VDynamic;
+type TombShadowEnabled = unsafe extern "system" fn(*mut VDynamic, u8) -> u8;
+type TombShadowSize = unsafe extern "system" fn(*mut VDynamic, i32) -> i32;
 
+struct TombDirApi {
+    alloc: TombAllocObj, ctor: usize, ty: usize, rotate: usize,
+    attach: usize, remove: usize, shadow_mode: usize, shadow_enable: usize,
+    shadow_size: usize, dynamic: usize,
+}
+static TOMB_DIR_API: OnceLock<TombDirApi> = OnceLock::new();
+
+// Resolve the native constructor from the typed class's binding for
+// hl.Class.__constructor__. On the exact December 22 HLB7 profile only,
+// the supplied bytecode also provides its verified function ID. Validate
+// the register types and JIT entry before using either path.
+fn resolve_tomb_dir_ctor(rt: &RuntimeContext) -> Option<(usize, usize)> {
+    let regions = collect_regions();
+    let code = CodeMetadata::read(&regions, rt.code)?;
+    let table_len = code.nfunctions.checked_add(code.nnatives)?;
+    let ptrs = read_usize_if_readable(&regions, rt.module.checked_add(HL_MODULE_FUNCTIONS_PTRS_OFFSET)?)?;
+    let indexes = read_usize_if_readable(&regions, rt.module.checked_add(HL_MODULE_FUNCTIONS_INDEXES_OFFSET)?)?;
+    if !is_range_readable(&regions, ptrs, table_len.checked_mul(size_of::<usize>())?)
+        || !is_range_readable(&regions, indexes, table_len.checked_mul(size_of::<i32>())?) { return None; }
+    let from_binding = (|| -> Option<usize> {
+        let class = resolve_static_object(rt, "h3d.scene.pbr.$DirLight")?;
+        let class_ty = unsafe { (*class).t };
+        let obj = unsafe { (*class_ty).data as *mut HlTypeObj };
+        if !is_range_readable(&regions, obj as usize, size_of::<HlTypeObj>()) { return None; }
+        let obj = unsafe { &*obj };
+        let count = usize::try_from(obj.nbindings).ok()?;
+        if !(1..=16).contains(&count) || !is_range_readable(&regions, obj.bindings as usize, count * 8) { return None; }
+        for i in 0..count {
+            let at = obj.bindings as usize + i * 8;
+            // field 4 is hl.Class.__constructor__, verified in the base
+            // class layout and the supplied HLB7 type metadata.
+            if read_i32_if_readable(&regions, at)? == 4 {
+                return usize::try_from(read_i32_if_readable(&regions, at + 4)?).ok();
+            }
+        }
+        None
+    })();
+    let validate = |fi: usize| -> Option<(usize, usize)> {
+        if fi >= table_len { return None; }
+        let idx = usize::try_from(read_i32_if_readable(&regions, indexes + fi * 4)?).ok()?;
+        if idx >= code.nfunctions { return None; }
+        let (actual, nregs, fty, regs) = if code.version == 7 {
+            let f = unsafe { &*(code.functions as *const HlFunctionV7).add(idx) };
+            (f.findex, f.nregs, f.t, f.regs)
+        } else {
+            let f = unsafe { &*(code.functions as *const HlFunction).add(idx) };
+            (f.findex, f.nregs, f.t, f.regs)
+        };
+        if actual as usize != fi || nregs < 4 || !is_range_readable(&regions, fty as usize, size_of::<HlType>())
+            || unsafe { (*fty).kind } != 10 || !is_range_readable(&regions, regs as usize, 4 * size_of::<usize>()) { return None; }
+        let arg = |i: usize| -> Option<*mut HlType> {
+            let p = read_usize_if_readable(&regions, regs as usize + i * size_of::<usize>())?;
+            is_range_readable(&regions, p, size_of::<HlType>()).then_some(p as *mut HlType)
+        };
+        let ty = arg(0)?;
+        if !type_inherits_named(ty, "h3d.scene.pbr.DirLight")
+            || !type_inherits_named(arg(1)?, "h3d.VectorImpl")
+            || !type_inherits_named(arg(2)?, "h3d.scene.Object")
+            || unsafe { (*arg(3)?).kind } != 19 { return None; }
+        let entry = read_usize_if_readable(&regions, ptrs + fi * size_of::<usize>())?;
+        if entry == 0 || !is_range_readable(&regions, entry, 64) { return None; }
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+        if unsafe { VirtualQuery(entry as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) }
+            != size_of::<MEMORY_BASIC_INFORMATION>() || mbi.State != MEM_COMMIT
+            || !matches!(mbi.Protect & 0xFF, PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE) { return None; }
+        log_line(&format!("Num/: native DirLight constructor verified, function {fi}"));
+        Some((entry, ty as usize))
+    };
+    from_binding.and_then(validate).or_else(|| {
+        // CodeMetadata::read verifies the complete build ID and counts;
+        // never reuse this function number for another build.
+        if code.version == 7 && code.nfunctions == 62558 { validate(38683) } else { None }
+    })
+}
+fn resolve_tomb_dir_api(api: &HashLinkApi, rt: &RuntimeContext) -> Option<TombDirApi> {
+    let method = |owner: &str, name: &str| find_method_site_from_metadata(rt, owner, name).map(|site| site.start);
+    let (ctor, ty) = resolve_tomb_dir_ctor(rt)?;
+    let module = unsafe { GetModuleHandleW(wide_nul("libhl.dll").as_ptr()) };
+    if module.is_null() { return None; }
+    let alloc: TombAllocObj = unsafe { load_export(module, b"hl_alloc_obj\0").ok()? };
+    let modes = resolve_static_object(rt, "h3d.pass.$RenderMode")?;
+    let key = hash(api, "Dynamic");
+    let mode_ty = lookup_field_type(unsafe { (*modes).t }, key, "Dynamic")?;
+    if unsafe { (*mode_ty).kind } != 18 { return None; }
+    let dynamic = unsafe { (api.dyn_getp)(modes, key, mode_ty) } as *mut VDynamic;
+    if dynamic.is_null() || unsafe { (*dynamic).t } != mode_ty { return None; }
+    Some(TombDirApi {
+        alloc, ctor, ty, dynamic: dynamic as usize,
+        rotate: method("h3d.scene.Object", "setRotation")?,
+        attach: method("h3d.scene.Object", "addChild")?,
+        remove: method("h3d.scene.Object", "remove")?,
+        shadow_mode: method("h3d.pass.DirShadowMap", "set_mode")?,
+        shadow_enable: method("h3d.pass.DirShadowMap", "set_enabled")?,
+        shadow_size: method("h3d.pass.Shadows", "set_size")?,
+    })
+}
 #[derive(Clone, Copy)]
 struct TombAmbientState {
     tomb: usize,
     enabled: bool,
-    last_renderer: usize,
-    last_env: usize,
-    last_cave: bool,
     reported_failure: bool,
 }
 impl TombAmbientState {
-    const EMPTY: Self = Self { tomb: 0, enabled: false, last_renderer: 0, last_env: 0, last_cave: false, reported_failure: false };
+    const EMPTY: Self = Self { tomb: 0, enabled: false, reported_failure: false };
 }
 thread_local! {
     static TOMB_AMBIENT_STATE: Cell<TombAmbientState> = const { Cell::new(TombAmbientState::EMPTY) };
     static TOMB_AMBIENT_RUNNING: Cell<bool> = const { Cell::new(false) };
+    // Explicit cleanup on disable/scene changes. Do not call into HashLink
+    // from a TLS destructor when the game is already shutting down.
+    static TOMB_DIR_LIGHT: Cell<*mut TombLiveLight> = const { Cell::new(null_mut()) };
 }
-
 fn ensure_tomb_ambient_render_detour(api: &HashLinkApi) -> Result<(), String> {
     if ORIGINAL_TOMB_AMBIENT_RENDER.load(Ordering::Acquire) != 0 { return Ok(()); }
-    if preview_set_p().is_none() || preview_gc_root_fns().is_none() {
-        return Err("required HashLink pointer/GC exports unavailable".to_string());
+    if preview_gc_root_fns().is_none() {
+        return Err("required HashLink GC exports unavailable".to_string());
     }
     let rt = find_runtime_context(api)?;
-    if let (Some(key), Some(get)) = (
-        resolve_static_object(&rt, "h3d.scene.pbr.$Environment"),
-        find_method_site_from_metadata(&rt, "haxe.ds.ObjectMap", "get"),
-    ) {
-        let _ = TOMB_DEFAULT_ENV_LOOKUP.set((key as usize, get.start));
-        log_line("Num/: engine default environment cache lookup resolved");
-    } else {
-        log_line("Num/: default environment cache lookup unavailable; will use existing world environment");
-    }
-    if let Some(cave) = resolve_tomb_cave_api(api, &rt) {
-        let _ = TOMB_CAVE_API.set(cave);
-        log_line("Num/: original cave probe resource APIs resolved");
-    } else {
-        log_line("Num/: original cave probe API unavailable; using dim fallback");
-    }
+    let native = resolve_tomb_dir_api(api, &rt)
+        .ok_or_else(|| "native directional light/shadow APIs unavailable; no lighting changes applied".to_string())?;
+    let _ = TOMB_DIR_API.set(native);
     let site = find_method_site_from_metadata(&rt, "Game", "render")
         .ok_or_else(|| "Game.render not found".to_string())?;
     install_checked_map_detour(site.start, tomb_ambient_render_detour as *const c_void,
         &ORIGINAL_TOMB_AMBIENT_RENDER)?;
-    log_line("Num/: installed isolated tomb ambient Game.render hook");
+    log_line("Num/: installed directional light with dynamic shadows; ambient untouched");
     Ok(())
 }
-
 fn tomb_obj(api: &HashLinkApi, obj: *mut VDynamic, name: &str) -> Option<*mut VDynamic> {
     dyn_get_object(api, obj, hash(api, name), name)
 }
+fn tomb_is_type(p: *mut VDynamic, name: &str) -> bool {
+    !p.is_null() && type_inherits_named(unsafe { (*p).t }, name)
+}
 fn active_tomb(api: &HashLinkApi, game: *mut VDynamic) -> Option<(*mut VDynamic, *mut VDynamic)> {
     let mode = tomb_obj(api, game, "mode")?;
-    let ty = unsafe { (*mode).t };
-    // A tomb hallway can briefly replace world.Ruins. Use the same
-    // ent.Ruins identity so changing rooms never resets the toggle.
-    if !type_inherits_named(ty, "world.Ruins") && !type_inherits_named(ty, "world.RuinsHallway") {
-        return None;
-    }
+    if !tomb_is_type(mode, "world.Ruins") && !tomb_is_type(mode, "world.RuinsHallway") { return None; }
     let tomb = tomb_obj(api, mode, "ruins")?;
-    type_inherits_named(unsafe { (*tomb).t }, "ent.Ruins").then_some((mode, tomb))
+    tomb_is_type(tomb, "ent.Ruins").then_some((mode, tomb))
 }
-fn tomb_pbr_renderer(api: &HashLinkApi, mode: *mut VDynamic) -> Option<*mut VDynamic> {
+fn tomb_light_scene(api: &HashLinkApi, mode: *mut VDynamic) -> Option<*mut VDynamic> {
     let scene = tomb_obj(api, mode, "s3d")?;
+    if !tomb_is_type(scene, "h3d.scene.Scene") { return None; }
     let renderer = tomb_obj(api, scene, "renderer")?;
-    type_inherits_named(unsafe { (*renderer).t }, "h3d.scene.pbr.Renderer").then_some(renderer)
+    tomb_is_type(renderer, "h3d.scene.pbr.Renderer").then_some(scene)
 }
-fn usable_tomb_environment(api: &HashLinkApi, env: *mut VDynamic) -> bool {
-    !env.is_null()
-        && type_inherits_named(unsafe { (*env).t }, "h3d.scene.pbr.Environment")
-        && preview_number(api, env, "power").is_some()
-        && tomb_obj(api, env, "diffuse").is_some()
-        && tomb_obj(api, env, "specular").is_some()
-}
-fn tomb_environment(api: &HashLinkApi, game: *mut VDynamic, engine: *mut VDynamic,
-    original_env: *mut VDynamic) -> Option<(*mut VDynamic, &'static str)> {
-    // The gfx.Renderer constructor calls Environment.getDefault(), which
-    // stores a ready-to-use diffuse/specular environment in Engine.resCache.
-    // Read that cached resource; do not load prefabs or create lights at runtime.
-    if let Some(&(key, get_addr)) = TOMB_DEFAULT_ENV_LOOKUP.get() {
-        if let Some(cache) = tomb_obj(api, engine, "resCache") {
-            if type_inherits_named(unsafe { (*cache).t }, "haxe.ds.ObjectMap") {
-                let get: TombCacheGetFn = unsafe { std::mem::transmute(get_addr) };
-                let env = unsafe { get(cache, key as *mut VDynamic) };
-                if usable_tomb_environment(api, env) { return Some((env, "engine default")); }
-            }
-        }
-    }
-    // GameMode.initRenderer itself borrows the world renderer environment.
-    // Use this same live resource as a fallback, never a cached raw donor
-    // pointer from a cave that might already have been disposed.
-    if let Some(env) = tomb_obj(api, game, "world")
-        .and_then(|world| tomb_pbr_renderer(api, world))
-        .and_then(|renderer| tomb_obj(api, renderer, "env")) {
-        if usable_tomb_environment(api, env) { return Some((env, "world environment")); }
-    }
-    if usable_tomb_environment(api, original_env) {
-        return Some((original_env, "tomb environment"));
-    }
-    None
-}
-
-#[derive(Clone, Copy)]
-struct TombRenderBool { key: i32, ty: *mut HlType, original: bool }
-impl TombRenderBool {
-    fn read(api: &HashLinkApi, renderer: *mut VDynamic, name: &str) -> Option<Self> {
-        let key = hash(api, name);
-        let ty = lookup_field_type(unsafe { (*renderer).t }, key, name)?;
-        if unsafe { (*ty).kind } != 7 { return None; }
-        Some(Self { key, ty, original: read_pref_bool(api, renderer, key, ty) })
-    }
-    fn set(self, api: &HashLinkApi, renderer: *mut VDynamic, value: bool) {
-        write_pref_bool(api, renderer, self.key, self.ty, value);
-    }
-}
-
-const TOMB_CAVE_POWER: f64 = 0.70;
-const TOMB_CAVE_TEXTURE: &str = "prefabs/lighting/textures/envMapRatsCave.jpg";
-type CaveUnary = unsafe extern "system" fn(*mut VDynamic) -> *mut VDynamic;
-type CaveBinary = unsafe extern "system" fn(*mut VDynamic, *mut VDynamic) -> *mut VDynamic;
-type CaveExists = unsafe extern "system" fn(*mut VDynamic, *mut VDynamic) -> u8;
-type CaveString = unsafe extern "system" fn(*const u8) -> *mut VDynamic;
-type CaveMipLevels = unsafe extern "system" fn(*mut VDynamic) -> i32;
-
-struct TombCaveApi {
-    loader_class: usize, from_utf8: usize, exists: usize, load: usize,
-    to_prefab: usize, load_prefab: usize, shared_params: usize,
-    baked_paths: usize, acquire: usize, array_get: usize, mip_levels: usize,
-}
-static TOMB_CAVE_API: OnceLock<TombCaveApi> = OnceLock::new();
-
-// Static Haxe methods are closure fields on their typed class globals.
-// Validate the unbound vclosure layout rather than depending on bytecode
-// function IDs (which change with every patch).
-fn tomb_static_fn(api: &HashLinkApi, rt: &RuntimeContext, owner: &str, name: &str) -> Option<usize> {
-    if let Some(site) = find_method_site_from_metadata(rt, owner, name) {
-        return Some(site.start);
-    }
-    let class = resolve_static_object(rt, owner)?;
-    let key = hash(api, name);
-    let ty = lookup_field_type(unsafe { (*class).t }, key, name)?;
-    if unsafe { (*ty).kind } != 10 { return None; }
-    let closure = unsafe { (api.dyn_getp)(class, key, ty) } as usize;
-    let regions = collect_regions();
-    if closure == 0 || !is_range_readable(&regions, closure, 24)
-        || read_usize_if_readable(&regions, closure)? != ty as usize
-        || read_i32_if_readable(&regions, closure + 16)? != 0 { return None; }
-    let entry = read_usize_if_readable(&regions, closure + 8)?;
-    if entry == 0 || !is_range_readable(&regions, entry, 32) { return None; }
-    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
-    if unsafe { VirtualQuery(entry as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) }
-        != size_of::<MEMORY_BASIC_INFORMATION>() || mbi.State != MEM_COMMIT
-        || !matches!(mbi.Protect & 0xFF, PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE) { return None; }
-    Some(entry)
-}
-fn resolve_tomb_cave_api(api: &HashLinkApi, rt: &RuntimeContext) -> Option<TombCaveApi> {
-    let method = |owner: &str, name: &str| find_method_site_from_metadata(rt, owner, name).map(|site| site.start);
-    Some(TombCaveApi {
-        loader_class: resolve_static_object(rt, "hxd.res.$Loader")? as usize,
-        from_utf8: tomb_static_fn(api, rt, "$String", "fromUTF8")?,
-        exists: method("hxd.res.Loader", "exists")?,
-        load: method("hxd.res.Loader", "load")?,
-        to_prefab: method("hxd.res.Any", "toPrefab")?,
-        load_prefab: method("hrt.prefab.Resource", "load")?,
-        shared_params: method("hrt.prefab.vlm.LightProbe", "getSharedParams")?,
-        baked_paths: tomb_static_fn(api, rt, "hrt.prefab.vlm.$SharedProbeEnv", "getBakedPaths")?,
-        acquire: tomb_static_fn(api, rt, "hrt.prefab.vlm.$SharedProbeEnv", "acquire")?,
-        array_get: method("hl.types.ArrayObj", "getDyn")?,
-        mip_levels: method("h3d.scene.pbr.Environment", "getMipLevels")?,
-    })
-}
-struct CaveRoot {
+struct TombLightRoot {
     slot: Box<*mut c_void>,
     remove: PreviewGcRootFn,
 }
-impl CaveRoot {
+impl TombLightRoot {
     fn new(ptr: *mut VDynamic) -> Option<Self> {
         if ptr.is_null() { return None; }
         let (add, remove) = preview_gc_root_fns()?;
@@ -876,239 +859,97 @@ impl CaveRoot {
     }
     fn ptr(&self) -> *mut VDynamic { (*self.slot).cast() }
 }
-impl Drop for CaveRoot {
+impl Drop for TombLightRoot {
     fn drop(&mut self) {
         unsafe { (self.remove)((&mut *self.slot as *mut *mut c_void).cast()); }
     }
 }
-fn cave_is_type(p: *mut VDynamic, name: &str) -> bool {
-    !p.is_null() && type_inherits_named(unsafe { (*p).t }, name)
+struct TombLiveLight {
+    root: TombLightRoot,
+    scene: usize,
 }
-fn cave_string_eq(api: &HashLinkApi, p: *mut VDynamic, expected: &str) -> bool {
-    if !cave_is_type(p, "String") { return false; }
-    let n = expected.encode_utf16().count();
-    if preview_int(api, p, "length") != Some(n as i32) { return false; }
-    let key = hash(api, "bytes");
-    let Some(ty) = lookup_field_type(unsafe { (*p).t }, key, "bytes") else { return false; };
-    if unsafe { (*ty).kind } != 8 { return false; }
-    let bytes = unsafe { (api.dyn_getp)(p, key, ty) } as usize;
-    let regions = collect_regions();
-    bytes != 0 && is_range_readable(&regions, bytes, n * 2)
-        && unsafe { slice::from_raw_parts(bytes as *const u16, n) }.iter().copied().eq(expected.encode_utf16())
-}
-#[derive(Clone, Copy)]
-struct CaveResource {
-    engine: usize, shared: usize, rotation: f64, hdr_max: f64, ignored: i32,
-}
-#[derive(Clone, Copy)]
-enum CaveResourceState { Untried, Unavailable, Loaded(CaveResource) }
-thread_local! {
-    static TOMB_CAVE_RESOURCE: Cell<CaveResourceState> = const { Cell::new(CaveResourceState::Untried) };
-}
-fn load_tomb_cave(api: &HashLinkApi, engine: *mut VDynamic) -> Result<CaveResource, &'static str> {
-    let native = TOMB_CAVE_API.get().ok_or("cave API not available")?;
-    let loader = tomb_obj(api, native.loader_class as *mut VDynamic, "currentInstance")
-        .filter(|&p| cave_is_type(p, "hxd.res.Loader")).ok_or("resource loader unavailable")?;
-    let string: CaveString = unsafe { std::mem::transmute(native.from_utf8) };
-    let exists: CaveExists = unsafe { std::mem::transmute(native.exists) };
-    let load: CaveBinary = unsafe { std::mem::transmute(native.load) };
-    let to_prefab: CaveUnary = unsafe { std::mem::transmute(native.to_prefab) };
-    let load_prefab: CaveUnary = unsafe { std::mem::transmute(native.load_prefab) };
-    let params_fn: CaveUnary = unsafe { std::mem::transmute(native.shared_params) };
-    let get_paths: CaveUnary = unsafe { std::mem::transmute(native.baked_paths) };
-    let acquire: CaveUnary = unsafe { std::mem::transmute(native.acquire) };
-    let array_get: SlotArrayGetFn = unsafe { std::mem::transmute(native.array_get) };
-    let path = CaveRoot::new(unsafe { string(b"prefabs/places/generic/Mine_two_side.prefab\0".as_ptr()) })
-        .ok_or("could not create cave resource path")?;
-    if unsafe { exists(loader, path.ptr()) } == 0 { return Err("original cave prefab missing"); }
-    let any = CaveRoot::new(unsafe { load(loader, path.ptr()) }).ok_or("cave resource missing")?;
-    if !cave_is_type(any.ptr(), "hxd.res.Any") { return Err("unexpected cave resource type"); }
-    let resource = CaveRoot::new(unsafe { to_prefab(any.ptr()) }).ok_or("cave prefab resource unavailable")?;
-    if !cave_is_type(resource.ptr(), "hrt.prefab.Resource") { return Err("unexpected prefab type"); }
-    // Parse the resource only, never instantiate or alter the cave scene.
-    let prefab = CaveRoot::new(unsafe { load_prefab(resource.ptr()) }).ok_or("cave prefab could not load")?;
-    if !cave_is_type(prefab.ptr(), "hrt.prefab.Prefab") { return Err("unexpected prefab root"); }
-    let _ = SLOT_ARRAY_GET.set(native.array_get);
-    let probe = battle_visual_array(api, prefab.ptr(), "_children").into_iter()
-        .find(|&p| cave_is_type(p, "hrt.prefab.vlm.LightProbe") &&
-            tomb_obj(api, p, "texturePath").is_some_and(|s| cave_string_eq(api, s, TOMB_CAVE_TEXTURE)))
-        .ok_or("original cave light probe not found")?;
-    let rotation = preview_number(api, probe, "rotation").ok_or("missing probe rotation")?.to_radians();
-    let hdr_max = preview_number(api, probe, "hdrMax").ok_or("missing probe HDR range")?;
-    let ignored = preview_int(api, probe, "ignoredSpecLevels").ok_or("missing probe mip setting")?;
-    let texture = tomb_obj(api, probe, "texturePath").ok_or("missing cave texture")?;
-    if unsafe { exists(loader, texture) } == 0 { return Err("original cave texture missing"); }
-    let params = CaveRoot::new(unsafe { params_fn(probe) }).ok_or("probe parameters unavailable")?;
-    // Require both baked maps before acquire: do not start a GPU bake
-    // inside Game.render if a game update removes the original resources.
-    let paths = CaveRoot::new(unsafe { get_paths(params.ptr()) }).ok_or("baked cave paths unavailable")?;
-    if !cave_is_type(paths.ptr(), "hl.types.ArrayObj") || preview_int(api, paths.ptr(), "length") != Some(2) {
-        return Err("unexpected baked cave path list");
-    }
-    for i in 0..2 {
-        let p = unsafe { array_get(paths.ptr(), i) };
-        if !cave_is_type(p, "String") || unsafe { exists(loader, p) } == 0 {
-            return Err("original baked cave maps missing");
+fn tomb_detach_light(api: &HashLinkApi) {
+    let p = TOMB_DIR_LIGHT.with(|cell| cell.replace(null_mut()));
+    if p.is_null() { return; }
+    let live = unsafe { Box::from_raw(p) };
+    if tomb_obj(api, live.root.ptr(), "parent").is_some() {
+        if let Some(native) = TOMB_DIR_API.get() {
+            let remove: TombRemove = unsafe { std::mem::transmute(native.remove) };
+            // Native onRemove disposes the owned shadow map.
+            unsafe { remove(live.root.ptr()); }
         }
     }
-    let shared = CaveRoot::new(unsafe { acquire(params.ptr()) }).ok_or("cave map acquisition failed")?;
-    if !cave_is_type(shared.ptr(), "hrt.prefab.vlm.SharedProbeEnv") { return Err("unexpected cave map resource"); }
-    let result = CaveResource { engine: engine as usize, shared: shared.ptr() as usize, rotation, hdr_max, ignored };
-    // Retain one native cache reference and one GC root for this engine's
-    // lifetime. Never release or reuse the resource across a changed engine.
-    std::mem::forget(shared);
-    Ok(result)
+    log_line("Num/: removed photo-only directional light");
 }
-fn tomb_cave_resource(api: &HashLinkApi, engine: *mut VDynamic) -> Option<CaveResource> {
-    TOMB_CAVE_RESOURCE.with(|cell| {
-        let state = match cell.get() {
-            CaveResourceState::Untried => {
-                let state = match load_tomb_cave(api, engine) {
-                    Ok(cave) => {
-                        log_line("Num/: original cave probe acquired from Mine_two_side");
-                        CaveResourceState::Loaded(cave)
-                    }
-                    Err(reason) => {
-                        log_line(&format!("Num/: cave probe unavailable ({reason}); using dim fallback"));
-                        CaveResourceState::Unavailable
-                    }
-                };
-                cell.set(state);
-                state
-            }
-            state => state,
-        };
-        match state {
-            CaveResourceState::Loaded(cave) if cave.engine == engine as usize => Some(cave),
-            _ => None,
-        }
-    })
+fn tomb_set_int(api: &HashLinkApi, obj: *mut VDynamic, name: &str, value: i32) -> Option<()> {
+    let key = hash(api, name);
+    let ty = lookup_field_type(unsafe { (*obj).t }, key, name)?;
+    if unsafe { (*ty).kind } != 3 { return None; }
+    unsafe { (api.dyn_seti)(obj, key, ty, value); }
+    Some(())
 }
-struct CaveTextureScope {
-    api: &'static HashLinkApi, donor: *mut VDynamic, set: PreviewDynSetP,
-    diffuse_key: i32, diffuse_ty: *mut HlType, old_diffuse: CaveRoot,
-    spec_key: i32, spec_ty: *mut HlType, old_spec: CaveRoot,
-    old_rotation: f64, old_hdr: f64, levels_key: i32, levels_ty: *mut HlType, old_levels: i32,
+fn tomb_set_float(api: &HashLinkApi, obj: *mut VDynamic, name: &str, value: f64) -> Option<()> {
+    preview_number(api, obj, name)?;
+    write_number_field(api, obj, hash(api, name), value);
+    Some(())
 }
-impl CaveTextureScope {
-    fn begin(api: &'static HashLinkApi, donor: *mut VDynamic, engine: *mut VDynamic) -> Option<Self> {
-        let cave = tomb_cave_resource(api, engine)?;
-        let shared = cave.shared as *mut VDynamic;
-        let diffuse = tomb_obj(api, shared, "diffuse").filter(|&p| cave_is_type(p, "h3d.mat.Texture"))?;
-        let spec = tomb_obj(api, shared, "specular").filter(|&p| cave_is_type(p, "h3d.mat.Texture"))?;
-        let ty = unsafe { (*donor).t };
-        let diffuse_key = hash(api, "diffuse");
-        let spec_key = hash(api, "specular");
-        let diffuse_ty = lookup_field_type(ty, diffuse_key, "diffuse")?;
-        let spec_ty = lookup_field_type(ty, spec_key, "specular")?;
-        if !type_inherits_named(diffuse_ty, "h3d.mat.Texture") || !type_inherits_named(spec_ty, "h3d.mat.Texture") { return None; }
-        let old_diffuse = CaveRoot::new(tomb_obj(api, donor, "diffuse")?)?;
-        let old_spec = CaveRoot::new(tomb_obj(api, donor, "specular")?)?;
-        let old_rotation = preview_number(api, donor, "rotation")?;
-        let old_hdr = preview_number(api, donor, "hdrMax")?;
-        let levels_key = hash(api, "specLevels");
-        let levels_ty = lookup_field_type(ty, levels_key, "specLevels")?;
-        let old_levels = preview_int(api, donor, "specLevels")?;
-        let set = preview_set_p()?;
-        let mip_levels: CaveMipLevels = unsafe { std::mem::transmute(TOMB_CAVE_API.get()?.mip_levels) };
-        let scope = Self { api, donor, set, diffuse_key, diffuse_ty, old_diffuse, spec_key, spec_ty,
-            old_spec, old_rotation, old_hdr, levels_key, levels_ty, old_levels };
-        unsafe {
-            set(donor, diffuse_key, diffuse_ty, diffuse.cast());
-            set(donor, spec_key, spec_ty, spec.cast());
-        }
-        let levels = unsafe { mip_levels(donor) }.checked_sub(cave.ignored)?;
-        if !(1..=16).contains(&levels) { return None; }
-        unsafe { (api.dyn_seti)(donor, levels_key, levels_ty, levels); }
-        write_number_field(api, donor, hash(api, "rotation"), cave.rotation);
-        write_number_field(api, donor, hash(api, "hdrMax"), cave.hdr_max);
-        Some(scope)
+fn tomb_create_light(api: &HashLinkApi, scene: *mut VDynamic) -> Option<TombLiveLight> {
+    let native = TOMB_DIR_API.get()?;
+    let ctor: TombDirCtor = unsafe { std::mem::transmute(native.ctor) };
+    let rotate: TombDirRotate = unsafe { std::mem::transmute(native.rotate) };
+    let attach: TombAddChild = unsafe { std::mem::transmute(native.attach) };
+    let mode: TombShadowMode = unsafe { std::mem::transmute(native.shadow_mode) };
+    let enable: TombShadowEnabled = unsafe { std::mem::transmute(native.shadow_enable) };
+    let size: TombShadowSize = unsafe { std::mem::transmute(native.shadow_size) };
+    let root = TombLightRoot::new(unsafe { (native.alloc)(native.ty as *mut HlType) })?;
+    let light = root.ptr();
+    if !tomb_is_type(light, "h3d.scene.pbr.DirLight") { return None; }
+    // Same native constructor used by hrt.prefab.Light.makeObject; null
+    // direction/parent/cascade creates an independent DirShadowMap.
+    unsafe { ctor(light, null_mut(), null_mut(), null_mut()); }
+    let shadows = tomb_obj(api, light, "shadows")?;
+    if !tomb_is_type(shadows, "h3d.pass.DirShadowMap") { return None; }
+    tomb_set_float(api, light, "power", TOMB_DIR_POWER)?;
+    unsafe {
+        // Editor-light transform from the provided Ruins.l3d.
+        rotate(light, 20.1_f64.to_radians(), 32.5_f64.to_radians(), (-151.8_f64).to_radians());
+        size(shadows, TOMB_SHADOW_SIZE);
     }
-}
-impl Drop for CaveTextureScope {
-    fn drop(&mut self) {
-        unsafe {
-            (self.set)(self.donor, self.diffuse_key, self.diffuse_ty, self.old_diffuse.ptr().cast());
-            (self.set)(self.donor, self.spec_key, self.spec_ty, self.old_spec.ptr().cast());
-            (self.api.dyn_seti)(self.donor, self.levels_key, self.levels_ty, self.old_levels);
-        }
-        write_number_field(self.api, self.donor, hash(self.api, "rotation"), self.old_rotation);
-        write_number_field(self.api, self.donor, hash(self.api, "hdrMax"), self.old_hdr);
+    // Native PCF sampling, matching the game's own light prefab path.
+    tomb_set_int(api, shadows, "samplingKind", 2)?;
+    tomb_set_float(api, shadows, "pcfScale", 1.5)?;
+    tomb_set_float(api, shadows, "bias", 0.01)?;
+    unsafe {
+        mode(shadows, native.dynamic as *mut VDynamic);
+        enable(shadows, 1);
     }
-}
-
-struct TombAmbientScope {
-    api: &'static HashLinkApi,
-    renderer_root: Box<*mut c_void>,
-    old_env_root: Box<*mut c_void>,
-    donor: *mut VDynamic,
-    env_key: i32,
-    env_type: *mut HlType,
-    power_key: i32,
-    old_power: f64,
-    cave: Option<CaveTextureScope>,
-    applied_power: f64,
-    indirect: TombRenderBool,
-    with_direct: Option<TombRenderBool>,
-    set_p: PreviewDynSetP,
-    remove_root: PreviewGcRootFn,
-}
-impl TombAmbientScope {
-    fn begin(api: &'static HashLinkApi, game: *mut VDynamic, engine: *mut VDynamic,
-        renderer: *mut VDynamic) -> Option<(Self, &'static str)> {
-        let env_key = hash(api, "env");
-        let env_type = lookup_field_type(unsafe { (*renderer).t }, env_key, "env")?;
-        if unsafe { (*env_type).kind } != TYPE_KIND_OBJ
-            || !type_inherits_named(env_type, "h3d.scene.pbr.Environment") { return None; }
-        let old_env = unsafe { (api.dyn_getp)(renderer, env_key, env_type) };
-        let (donor, source) = tomb_environment(api, game, engine, old_env.cast())?;
-        let old_power = preview_number(api, donor, "power")?;
-        let power_key = hash(api, "power");
-        let indirect = TombRenderBool::read(api, renderer, "indirectEnv")?;
-        let with_direct = TombRenderBool::read(api, renderer, "indirectWithDirectLight");
-        let set_p = preview_set_p()?;
-        let (add_root, remove_root) = preview_gc_root_fns()?;
-        // Keep the renderer and original environment alive while the
-        // game runs its render pass. The donor remains owned by the engine.
-        let mut renderer_root = Box::new(renderer.cast::<c_void>());
-        let mut old_env_root = Box::new(old_env);
-        unsafe {
-            add_root((&mut *renderer_root as *mut *mut c_void).cast());
-            if !old_env.is_null() { add_root((&mut *old_env_root as *mut *mut c_void).cast()); }
-        }
-        let cave = CaveTextureScope::begin(api, donor, engine);
-        let (source, applied_power) = if cave.is_some() {
-            ("original cave probe (envMapRatsCave.jpg)", TOMB_CAVE_POWER)
-        } else { (source, TOMB_AMBIENT_POWER) };
-        let scope = Self { api, renderer_root, old_env_root, donor, env_key, env_type, power_key,
-            old_power, cave, applied_power, indirect, with_direct, set_p, remove_root };
-        unsafe { set_p(renderer, env_key, env_type, donor.cast()); }
-        // beginPbr computes irradiance from Environment.power squared.
-        // Leave the normal cursor light alone; the map-based indirect light
-        // illuminates areas behind it and preserves material shading.
-        write_number_field(api, donor, power_key, applied_power);
-        indirect.set(api, renderer, true);
-        if let Some(flag) = with_direct { flag.set(api, renderer, true); }
-        Some((scope, source))
+    if preview_bool(api, shadows, "enabled") != Some(true)
+        || tomb_obj(api, shadows, "mode")? as usize != native.dynamic { return None; }
+    unsafe { attach(scene, light); }
+    if tomb_obj(api, light, "parent") != Some(scene) {
+        let remove: TombRemove = unsafe { std::mem::transmute(native.remove) };
+        unsafe { remove(light); }
+        return None;
     }
+    log_line(&format!("Num/: native directional editor light enabled, power {:.2}, dynamic PCF {} (no ambient override)",
+        TOMB_DIR_POWER, TOMB_SHADOW_SIZE));
+    Some(TombLiveLight { root, scene: scene as usize })
 }
-impl Drop for TombAmbientScope {
-    fn drop(&mut self) {
-        let renderer = (*self.renderer_root).cast::<VDynamic>();
-        write_number_field(self.api, self.donor, self.power_key, self.old_power);
-        drop(self.cave.take());
-        let current = unsafe { (self.api.dyn_getp)(renderer, self.env_key, self.env_type) };
-        if current == self.donor.cast() {
-            unsafe { (self.set_p)(renderer, self.env_key, self.env_type, *self.old_env_root); }
+fn tomb_ensure_light(api: &HashLinkApi, scene: *mut VDynamic) -> bool {
+    let p = TOMB_DIR_LIGHT.with(Cell::get);
+    if !p.is_null() {
+        let live = unsafe { &*p };
+        if live.scene == scene as usize && tomb_obj(api, live.root.ptr(), "parent") == Some(scene) {
+            return true;
         }
-        self.indirect.set(self.api, renderer, self.indirect.original);
-        if let Some(flag) = self.with_direct { flag.set(self.api, renderer, flag.original); }
-        unsafe {
-            if !(*self.old_env_root).is_null() {
-                (self.remove_root)((&mut *self.old_env_root as *mut *mut c_void).cast());
-            }
-            (self.remove_root)((&mut *self.renderer_root as *mut *mut c_void).cast());
+        tomb_detach_light(api);
+    }
+    match tomb_create_light(api, scene) {
+        Some(live) => {
+            TOMB_DIR_LIGHT.with(|cell| cell.set(Box::into_raw(Box::new(live))));
+            true
         }
+        None => false,
     }
 }
 
@@ -1122,49 +963,39 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
     }
     let toggle = TOMB_AMBIENT_PENDING.swap(false, Ordering::AcqRel);
     let mut state = TOMB_AMBIENT_STATE.with(Cell::get);
-    let scope = (|| -> Option<TombAmbientScope> {
-        if !state.enabled && !toggle { return None; }
-        let api = HASHLINK.get()?;
-        let Some((mode, tomb)) = active_tomb(api, game) else {
+    if let Some(api) = HASHLINK.get() {
+        if let Some((mode, tomb)) = active_tomb(api, game) {
+            if state.tomb != tomb as usize {
+                tomb_detach_light(api);
+                state = TombAmbientState { tomb: tomb as usize, ..TombAmbientState::EMPTY };
+            }
+            if toggle {
+                state.enabled = !state.enabled;
+                state.reported_failure = false;
+                log_line(if state.enabled { "Num/: directional tomb light requested" } else { "Num/: directional tomb light disabled" });
+            }
+            if state.enabled {
+                if let Some(scene) = tomb_light_scene(api, mode) {
+                    if !state.reported_failure && !tomb_ensure_light(api, scene) {
+                        tomb_detach_light(api);
+                        state.reported_failure = true;
+                        log_line("Num/: could not create shadow-casting light; original lighting unchanged");
+                    }
+                } else {
+                    tomb_detach_light(api);
+                }
+            } else {
+                tomb_detach_light(api);
+            }
+        } else {
+            tomb_detach_light(api);
             if state.enabled { log_line("Num/: normal lighting restored on tomb exit"); }
             if toggle { log_line("Num/: ignored outside a tomb"); }
             state = TombAmbientState::EMPTY;
-            return None;
-        };
-        if state.tomb != tomb as usize {
-            state = TombAmbientState { tomb: tomb as usize, ..TombAmbientState::EMPTY };
         }
-        if toggle {
-            state.enabled = !state.enabled;
-            state.reported_failure = false;
-            state.last_renderer = 0;
-            log_line(if state.enabled { "Num/: tomb ambient lighting enabled" } else { "Num/: tomb ambient lighting disabled" });
-        }
-        if !state.enabled { return None; }
-        let result = tomb_pbr_renderer(api, mode)
-            .and_then(|renderer| TombAmbientScope::begin(api, game, engine, renderer));
-        let Some((scope, source)) = result else {
-            if !state.reported_failure {
-                log_line("Num/: no compatible PBR environment yet; waiting for scene");
-                state.reported_failure = true;
-            }
-            return None;
-        };
-        let renderer = *scope.renderer_root as usize;
-        let donor = scope.donor as usize;
-        if state.last_renderer != renderer || state.last_env != donor || state.last_cave != scope.cave.is_some() || state.reported_failure {
-            log_line(&format!("Num/: global ambient applied using {source}, power {:.2} (was {:.2})",
-                scope.applied_power, scope.old_power));
-        }
-        state.last_renderer = renderer;
-        state.last_env = donor;
-        state.last_cave = scope.cave.is_some();
-        state.reported_failure = false;
-        Some(scope)
-    })();
+    }
     TOMB_AMBIENT_STATE.with(|cell| cell.set(state));
     original(game, engine);
-    drop(scope);
     TOMB_AMBIENT_RUNNING.with(|running| running.set(false));
 }
 
