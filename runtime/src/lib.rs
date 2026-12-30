@@ -506,7 +506,7 @@ pub unsafe fn start_runtime(instance: HINSTANCE) {
 }
 
 unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
-    log_line("worker thread started | Photo Mode Fardensa December 30 directional tomb light, 45-degree rotation and dynamic shadows (F6/F7/F8/F10, Num/)");
+    log_line("worker thread started | Photo Mode Fardensa December 30 Photo Mode only directional tomb light, 45-degree rotation and dynamic shadows (F6/F7/F8/F10, Num/)");
     let hotkey = match resolve_hotkey_config() {
         Ok(hotkey) => hotkey,
         Err(err) => {
@@ -557,6 +557,10 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
             let mut pid = 0u32;
             if window.is_null() || GetWindowThreadProcessId(window, &mut pid) == 0
                 || pid != GetCurrentProcessId() { continue; }
+            if !tomb_photo_active() {
+                log_line("Num/: ignored while Photo Mode is inactive");
+                continue;
+            }
             match resolve_hashlink().and_then(ensure_tomb_ambient_render_detour) {
                 Ok(()) => { let _ = TOMB_AMBIENT_PENDING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| Some((pending + 1) % TOMB_LIGHT_CYCLE)); }
                 Err(err) => log_line(&format!("Num/ directional tomb light unavailable: {err}")),
@@ -658,6 +662,7 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
                             VISUAL_FOG_DISABLED.store(false, Ordering::Release);
                         }
                         REQUESTED_HIDDEN.store(requested, Ordering::Relaxed);
+                        if !requested { TOMB_AMBIENT_PENDING.store(0, Ordering::Release); }
                         PENDING_TOGGLE.store(true, Ordering::Release);
                         TITLE_TOGGLE_GENERATION.fetch_add(1, Ordering::AcqRel);
                         log_line(&format!("requested hidden={requested}"));
@@ -827,7 +832,7 @@ fn ensure_tomb_ambient_render_detour(api: &HashLinkApi) -> Result<(), String> {
         .ok_or_else(|| "Game.render not found".to_string())?;
     install_checked_map_detour(site.start, tomb_ambient_render_detour as *const c_void,
         &ORIGINAL_TOMB_AMBIENT_RENDER)?;
-    log_line("Num/: installed directional light with dynamic shadows; ambient untouched");
+    log_line("Num/: installed Photo Mode only directional light with dynamic shadows; ambient untouched");
     Ok(())
 }
 fn tomb_obj(api: &HashLinkApi, obj: *mut VDynamic, name: &str) -> Option<*mut VDynamic> {
@@ -835,6 +840,11 @@ fn tomb_obj(api: &HashLinkApi, obj: *mut VDynamic, name: &str) -> Option<*mut VD
 }
 fn tomb_is_type(p: *mut VDynamic, name: &str) -> bool {
     !p.is_null() && type_inherits_named(unsafe { (*p).t }, name)
+}
+// Match the existing free-camera gate: the Photo Mode request must
+// still be active and the actual UI-hide state must have been applied.
+fn tomb_photo_active() -> bool {
+    REQUESTED_HIDDEN.load(Ordering::Acquire) && hidden_active()
 }
 fn active_tomb(api: &HashLinkApi, game: *mut VDynamic) -> Option<(*mut VDynamic, *mut VDynamic)> {
     let mode = tomb_obj(api, game, "mode")?;
@@ -979,7 +989,14 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
     let presses = TOMB_AMBIENT_PENDING.swap(0, Ordering::AcqRel);
     let mut state = TOMB_AMBIENT_STATE.with(Cell::get);
     if let Some(api) = HASHLINK.get() {
-        if let Some((mode, tomb)) = active_tomb(api, game) {
+        if !tomb_photo_active() {
+            // Remove the real light before drawing the first normal-mode
+            // frame, discard pending presses and reset the direction.
+            tomb_detach_light(api);
+            if state.direction_step != 0 { log_line("Num/: normal lighting restored on Photo Mode exit"); }
+            if presses != 0 { log_line("Num/: ignored while Photo Mode is inactive"); }
+            state = TombAmbientState::EMPTY;
+        } else if let Some((mode, tomb)) = active_tomb(api, game) {
             if state.tomb != tomb as usize {
                 tomb_detach_light(api);
                 state = TombAmbientState { tomb: tomb as usize, ..TombAmbientState::EMPTY };
