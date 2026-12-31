@@ -1,7 +1,7 @@
 name: Photomode + DevMenu combined test
 on:
   push:
-    branches: [test9-path-level-3]
+    branches: [test9-powershell-launcher]
   workflow_dispatch:
 permissions:
   contents: read
@@ -54,7 +54,7 @@ jobs:
           if ($log -notmatch 'Preview complete') { throw 'Preview did not complete' }
           if (Compare-Object $before (Measure-Fixture)) { throw 'Preview changed fixture' }
       - run: cargo +stable build --release --locked -p wartales-hideui-proxy-dinput8
-      - name: Compile desktop installer and test with synthetic game files
+      - name: Build the setup library and test the classic PowerShell menu
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path package/Photomode -Force | Out-Null
@@ -62,21 +62,70 @@ jobs:
           python combined/setup/generate.py generated package/Photomode/dinput8.dll
           if ($LASTEXITCODE) { throw 'Patch definition error' }
           $compiler = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          & $compiler /nologo /codepage:65001 /target:winexe /platform:x64 /out:package\Wartales-Setup.exe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll combined\setup\Window.cs combined\setup\Setup.cs generated\GameData.cs generated\Archive.cs
-          if ($LASTEXITCODE) { throw 'Installer compile failed' }
+          $code = Get-Content -Raw -Encoding UTF8 combined/setup/Setup.cs
+          $code.Replace('static class Setup {','public static class Setup {') | Set-Content -Encoding utf8 generated/Setup.cs
+          & $compiler /nologo /codepage:65001 /target:library /platform:anycpu /out:package\Wartales-Setup.Core.dll generated\Setup.cs generated\GameData.cs generated\Archive.cs
+          if ($LASTEXITCODE) { throw 'Setup build failed' }
           python combined/setup/fixture.py
           if ($LASTEXITCODE) { throw 'Fixture error' }
           & $compiler /nologo /codepage:65001 /target:exe /platform:x64 /out:Tests.exe combined\setup\Tests.cs combined\setup\Setup.cs generated\Fixture.cs generated\Archive.cs
           if ($LASTEXITCODE) { throw 'Tests compile failed' }
           ./Tests.exe
           if ($LASTEXITCODE) { throw 'Setup test failed' }
-      - name: Package separate combined test
+          & $compiler /nologo /codepage:65001 /target:library /platform:anycpu /out:preview-fixture\Wartales-Setup.Core.dll generated\Setup.cs generated\Fixture.cs generated\Archive.cs
+          if ($LASTEXITCODE) { throw 'Fixture compile failed' }
+          Move-Item package/Photomode/dinput8.dll package/dinput8.dll
+          Remove-Item package/Photomode
+          Copy-Item package/dinput8.dll preview-fixture/
+          foreach ($dir in 'package','preview-fixture') {
+            $hash=(Get-FileHash "$dir/Wartales-Setup.Core.dll").Hash
+            (Get-Content -Raw combined/Classic.ps1).Replace('__CORE_SHA256__',$hash) | Set-Content -Encoding ascii "$dir/Wartales-Combined-Test.ps1"
+          }
+      - name: Test Windows PowerShell preview and version switching
+        shell: powershell
+        run: |
+          $before=(Get-FileHash preview-fixture/res.pak).Hash
+          & ./preview-fixture/Wartales-Combined-Test.ps1 -CheckOnly
+          if ((Get-FileHash preview-fixture/res.pak).Hash -ne $before) { throw 'Preview changed archive' }
+          function Read-Host { param($Prompt) return $answers.Dequeue() }
+          foreach ($choice in 'J','N') {
+            $answers=New-Object System.Collections.Queue
+            foreach($answer in '2',$choice,'JA') { $answers.Enqueue($answer) }
+            & ./preview-fixture/Wartales-Combined-Test.ps1
+            if ($answers.Count -ne 0) { throw 'Unexpected menu flow' }
+            $actual=(Get-FileHash preview-fixture/res.pak).Hash
+            $layers=(Get-FileHash layers-only.pak).Hash
+            if ($choice -eq 'J' -and ($actual -eq $before -or $actual -eq $layers)) { throw 'Test 9 failed' }
+            if ($choice -eq 'N' -and $actual -ne $layers) { throw 'Test 8 failed' }
+          }
+      - name: Package classic launcher
         shell: pwsh
         run: |
-          Copy-Item combined/README.txt,LICENSE package/
+          Copy-Item combined/Wartales-Combined-Test.cmd package/
+          $readme = @'
+          WARTALES  |  PHOTOMODE + DEVMENU  |  TEST 9 CLASSIC
+          Windows PowerShell, Einzelspieler. Vorher Spielstand sichern.
+          Die ZIP vollstaendig in einen eigenen Ordner entpacken. Keine Dateien
+          einzeln in den Spielordner kopieren. Schutzfunktionen aktiviert lassen.
+          Wartales schliessen und Wartales-Combined-Test.cmd doppelklicken.
+          Spielordner bestaetigen, fuer bestehende Kampagnen Option 2 waehlen.
+          J = Test 9 mit Pfadquests ab Stufe 3, N = Test 8 ohne Pfadquests.
+          Nur JA bestaetigt die Installation. P prueft auf temporaeren Kopien.
+          Die Dateien Wartales-Setup.Core.dll und dinput8.dll neben dem Starter
+          lassen. Nur dinput8.dll wird bei Bedarf ins Spielverzeichnis kopiert.
+          Wenn lokale Richtlinien Skripte sperren, diesen Launcher nicht verwenden.
+          Die separate Windows-Version von Test 9 bietet dieselbe Spielfunktion.
+          '@
+          $docs=Get-Content -Raw -Encoding UTF8 combined/README.txt
+          $docs=$docs.Substring($docs.IndexOf('Die EXE')).Replace('Die EXE','Das Setup').Replace('Häkchen entfernen','N wählen').Replace('aktiviertem Häkchen','Auswahl J')
+          $docs=$docs.Replace('Diesen Test-9-Installer erneut öffnen und dieselbe Option 1 oder 2','Den Starter erneut öffnen und dieselbe Option 1 oder 2').Replace('und mit Weiter bestätigen','und mit JA bestätigen')
+          $license=Get-Content -Raw LICENSE
+          ($readme+"`r`n`r`n"+$docs+"`r`n"+$license) | Set-Content -Encoding utf8BOM package/README.txt
+          if (!(Get-Content -Raw package/README.txt).Contains($license)) { throw 'Missing license notice' }
+          if (Get-ChildItem package -Directory) { throw 'Unexpected subdirectory' }
           Push-Location package
           $files = Get-ChildItem -Recurse -File | Sort-Object FullName
-          if ($files.Count -ne 4) { throw 'Unexpected content' }
+          if ($files.Count -ne 5) { throw 'Unexpected content' }
           $lines = foreach ($file in $files) {
             $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
             "$hash  $([IO.Path]::GetRelativePath($pwd.Path,$file.FullName))"
@@ -86,6 +135,6 @@ jobs:
           Pop-Location
       - uses: actions/upload-artifact@v4
         with:
-          name: Wartales-Photomode-DevMenu-Combined-Test-9-Path-Level-3
+          name: Wartales-Photomode-DevMenu-Combined-Test-9-Classic
           path: package/
           if-no-files-found: error
