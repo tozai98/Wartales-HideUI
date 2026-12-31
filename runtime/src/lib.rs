@@ -559,7 +559,10 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
             let mut pid=0;
             if GetWindowThreadProcessId(GetForegroundWindow(),&mut pid)!=0 && pid==GetCurrentProcessId() {
                 match resolve_hashlink().and_then(ensure_game_update_detour) {
-                    Ok(_) => {QUEST_MENU.store(true,Ordering::Release);}
+                    Ok(_) => {
+                        DETOUR_INSTALLED.store(true, Ordering::Release);
+                        QUEST_MENU.store(true, Ordering::Release);
+                    }
                     Err(e) => log_line(&format!("Quest menu unavailable: {e}")),
                 }
             }
