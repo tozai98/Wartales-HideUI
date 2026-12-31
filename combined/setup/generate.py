@@ -53,7 +53,7 @@ lines.append('public static byte[] Build(byte[] data,int mode){if(mode==3)return
 changes=re.findall(r'Change-Byte \$data (0x\w+) (0x\w+) (0x\w+)',src)
 assert len(changes)==9
 for i,(a,x,y) in enumerate(changes):
-    lines.append(('if(always)' if i>=7 else '')+'{if(data['+a+']!='+x+')throw new Exception("Abweichung bei '+a+'");data['+a+']='+y+';}')
+    lines.append(('if(always)' if i>=7 else '')+'{if(data['+a+']!='+x+')throw new Exception("Unexpected byte at '+a+'");data['+a+']='+y+';}')
 blocks=re.findall(r"Replace-Block \$data (\w+) (\d+) .*?\('([^']+)'",src)
 assert len(blocks)==26,len(blocks)
 # Only the original DevMenu blocks are part of Test 8.
@@ -61,7 +61,7 @@ for addr,n,blob in blocks:
     if addr.startswith('0x'):
         lines.append('data=Replace(data,'+addr+','+n+',"'+blob+'");')
 lines.append('Buffer.BlockCopy(BitConverter.GetBytes(data.Length),0,data,4,4);')
-lines.append('''Setup.Check(Setup.Digest(data)==(always?existingHash:checkboxHash),"DevMenu-Pruefsumme falsch");return data;}
+lines.append('''Setup.Check(Setup.Digest(data)==(always?existingHash:checkboxHash),"DevMenu checksum mismatch");return data;}
 static byte[] Replace(byte[] d,int pos,int count,string encoded){
 byte[] add=Convert.FromBase64String(encoded), result=new byte[d.Length-count+add.Length];
 Buffer.BlockCopy(d,0,result,0,pos);Buffer.BlockCopy(add,0,result,pos,add.Length);
