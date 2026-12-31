@@ -1,3 +1,5 @@
+$questCheckboxHash = '22F3FBEBC852165C7089BE56F878C0F0EF1EECD307CED979573512C3CE2A8264'
+$questExistingHash = '50796E2DB9478F07E490267E731AD47245EB3BC3B1C32E2F2DC8EB9C782FB113'
 $ErrorActionPreference = 'Stop'
 $originalHash = '390D66628B94624EE72FA6D18AD8F47930ABD9FC2538D188EA4EE1CB24512E0E'
 $checkboxHash = '2132E8DD1DC6B46FB11962875078AFB9B4DCFAD2B3D4069F6DF1DCCD841E8B8B'
@@ -183,9 +185,9 @@ public static class SeptellePak {
 try {
     if (-not (Test-Path -LiteralPath $base -PathType Leaf)) { throw 'Copy these files into the Wartales installation folder containing hlboot.dat.' }
     $currentHash = (Get-FileHash -LiteralPath $base -Algorithm SHA256).Hash
-    if ($currentHash -notin @($originalHash,$checkboxHash,$existingHash,$combinedCheckboxHash,$combinedExistingHash,$test1CheckboxHash,$test1ExistingHash)) { throw 'Unsupported game build or another bytecode mod is installed. No files changed. If you have just updated Wartales, verify game files through Steam before retrying.' }
-    Write-Host 'Wartales - Photomode #68 + DevMenu v0.18 (Combined Test 4)'
-    Write-Host 'Options 1 and 2 enable the Ctrl+F11 quest menu and add ten armour layers to Ctrl+I.'
+    if ($currentHash -notin @($questCheckboxHash,$questExistingHash,$originalHash,$checkboxHash,$existingHash,$combinedCheckboxHash,$combinedExistingHash,$test1CheckboxHash,$test1ExistingHash)) { throw 'Unsupported game build or another bytecode mod is installed. No files changed. If you have just updated Wartales, verify game files through Steam before retrying.' }
+    Write-Host 'Wartales - Photomode #68 + DevMenu v0.18 (Combined Test 5)'
+    Write-Host 'Options 1 and 2 enable the Ctrl+J quest menu and add ten armour layers to Ctrl+I.'
     Write-Host 'Options 3 to 5 restore the Test 3 resource backup when present. Saves are not rolled back.'
     Write-Host '1 - Install combined test (new-game checkbox)'
     Write-Host '2 - Install combined test (always enabled; single-player only)'
@@ -225,7 +227,32 @@ try {
         $baseDevHash = if ($mode -in @('2','5')) { $existingHash } else { $checkboxHash }
         if ((Hash-Bytes $data) -ne $baseDevHash) { throw 'Base DevMenu output verification failed. No game files changed.' }
     }
-    $expectedHash = switch ($mode) { '1' {$checkboxHash} '2' {$existingHash} '3' {$originalHash} '4' {$checkboxHash} '5' {$existingHash} }
+    if ($mode -in @('1','2')) {
+        # Prepend guarded native menu branches to the verified DevMenu build.
+        # Keep offsets descending. Both DevMenu variants share this layout.
+        $data = Replace-Block $data 12098916 0 ([Convert]::FromBase64String('BAQEBA=='))
+        $data = Replace-Block $data 12098848 23 ([Convert]::FromBase64String('wABxT8AAazAHEJCvAIIQhImCBpCvkK4kBcAAmzg5BQACBgUlwACbOAU='))
+        $data = Replace-Block $data 12098308 0 ([Convert]::FromBase64String('BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE'))
+        $data = Replace-Block $data 12096990 49 ([Convert]::FromBase64String('wABxT8AAay8cgfSQrwCBpIGkDcAAX7sNgaWAyoGnAxUIFAcJgaGDeUqCnoIGgkWQrpCvDoRCCQckF8AAmzg5FwCA0BkBwAAvbwAoAg0vAggkBMAAOoNSBSQGl8MnBQAGGwPAADbEBAAFAAIDKQ0DOglHAiQEwAA6gwYIGgfAADahBAgnAgIHUgUkBJfDJwUABBoBwAA21gIFKBRvJhkUCyYaGToqGhqZcyQEl9EBCg5UDAkaC8AA9F8MCkALCwYGAQoFUQsKBiobGsAAWpQsGwgqGxrAAWZALBsKKhsawAFmQSwbCAUYwAFmQgEKJBoGQRgKOgcFGMABZkMBCmIaBkEYCjoDBRjAAWZEAQoGGgZBGAoBCgBRCwoGGQ3AAFj+CwMOAVcIDhoJwACg3w0IBg8cA8AANsUEAgkPRwMmEAMBPxEQRxEiEsAAayUAJxGAhRIkBJfRAQoOVAwJGgvAAPRfDApACwsGBgEKBVELCgYqGxrAAWZFLBsIKhsawAFmRiwbCiobGsABZkcsGwgFGMABZkgBCi0aBkEYCjoHBRjAAWZJAQoGGgZBGAo6AwUYwAFmSgEKSRoGQRgKAQoAUQsKBhkNwABY/gsDDgFXCA4aCcAAoN8NCAYPHAPAADbFBAIJD0cDJhADAT8REEcRIhLAAGsmACcRgIUSJASX0QEKDlQMCRoLwAD0XwwKQAsLBgYBCgVRCwoGKhsawAFmSywbCCobGsABZkwsGwoqGxrAAWZNLBsIBRjAAWZOAQoiGgZBGAo6BwUYwAFmTwEKJhoGQRgKOgMFGMABZlABCiMaBkEYCgEKAFELCgYZDcAAWP4LAw4BVwgOGgnAAKDfDQgGDxwDwAA2xQQCCQ9HAyYQAwE/ERBHESISwABrKAAnEYCFEiQEl9EBCg5UDAkaC8AA9F8MCkALCwYGAQoFUQsKBiobGsABZlEsGwgqGxrAAWZSLBsKKhsawABahSwbCAUYwAFmUwEKIxoGQRgKOgcFGMABZlQBCjsaBkEYCjoDBRjAAWZVAQpLGgZBGAoBCgBRCwoGGQ3AAFj+CwMOAVcIDhoJwACg3w0IBg8cA8AANsUEAgkPRwMmEAMBPxEQRxEiEsAAaykAJxGAhRIkBJfRAQoOVAwJGgvAAPRfDApACwsGBgEKBVELCgYFGMAAP8gBChcaBkEYCgEKAFELCgYZDcAAWP4LAw4BVwgOGgnAAKDfDQgGDxwDwAA2xQQCCQ9HAyYQAwE/ERBHESISwABrLgAnEYCFEiQVl3MaAcAAL00AFUMB'))
+        $data = Replace-Block $data 12096349 0 ([Convert]::FromBase64String('BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE'))
+        $data = Replace-Block $data 12096195 21 ([Convert]::FromBase64String('wABxT8AAaykTTJCvAIGhgkSQvJC7kK+CBoRCCQcNDgOA0oDSgpGCPoSRJAbAAJs4OQYAJSYHAG8uByEmCgcgLAofJgoHISwKHSYKByUsChsmEQcVJhIHEi4SGDkREhcmCAcLLggVJgkIOi4JEyoJCZlzLgkRKgoJwAFmUSwKDyoKCcABZlIsCg0qCgnAAFqFLAoLBQzAAFp3AQ0tGgtBDA0DCgE7DgoGDxwQwABnJQgLDg8uEAMDCgErCcABZlkKGQHAAD0JEBkBwABrLgBDAQ=='))
+        $data = Replace-Block $data 12096182 0 ([Convert]::FromBase64String('BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE'))
+        $data = Replace-Block $data 12096079 22 ([Convert]::FromBase64String('wABxT8AAaygUPJCvAIGhgkSWaoKNSpCvggaEQgkHDQ4DgNKA0oKRgj6EkSQHwACbODkHACUmCABvLgghJgsIICwLHyYLCCEsCx0mCwglLAsbJhIIFSYTCBIuExg5EhMXJgkICy4JFSYKCTouChMqCgqZcy4KESoLCsABZkssCw8qCwrAAWZMLAsNKgsKwAFmTSwLCwUNwABadwEOLRoMQQ0OAwsBOw8LBhAcEcAAZyUJDA8QLhEDAwsBKwrAAWZYCxkBwAA9CREZAcAAay4AQwE='))
+        $data = Replace-Block $data 12095950 0 ([Convert]::FromBase64String('BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE'))
+        $data = Replace-Block $data 12095801 21 ([Convert]::FromBase64String('wABxT8AAayYTS5CvAIGhgkSQz5DOkK+CBoRCCQcNDgOA0oDSgpGCPoSRJAbAAJs4OQYAJSYHAG8uByEmCgcgLAofJgoHISwKHSYKByUsChsmEQcVJhIHEi4SGDkREhcmCAcLLggVJgkIOi4JEyoJCZlzLgkRKgoJwAFmRSwKDyoKCcABZkYsCg0qCgnAAWZHLAoLBQzAAFp3AQ0tGgtBDA0DCgE7DgoGDxwQwABnJQgLDg8uEAMDCgErCcABZlcKGQHAAD0JEBkBwABrLgBDAQ=='))
+        $data = Replace-Block $data 12095791 0 ([Convert]::FromBase64String('BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE'))
+        $data = Replace-Block $data 12095748 15 ([Convert]::FromBase64String('wABxT8AAayUQL5CvAIGhkK+CBoRCCQcNDgOA0oDSgpGCPoSRJAPAAJs4OQMAJSYEAG8uBCEmBwQgLAcfJgcEISwHHSYHBCUsBxsmDgQVJg8EEi4PGDkODxcmBQQLLgUVJgYFOi4GEyoGBplzLgYRKgcGwABalCwHDyoHBsABZkAsBw0qBwbAAWZBLAcLBQnAAFp3AQotGghBCQoDBwE7CwcGDBwNwABnJQUICwwuDQMDBwErBsABZlYHGQHAAD0JDRkBwABrLgBDAQ=='))
+        $data = Replace-Block $data 4616242 0 ([Convert]::FromBase64String('BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA=='))
+        $data = Replace-Block $data 4612568 209 ([Convert]::FromBase64String('wAA3xpGXaoPpggYAkK+QroGhBwkDkLSQs4JEhImQt8AAN+3AADhfgp6QvJC7B5DPkM6B0IHPgj6EkYEHgQcGgLQGgLQGgLSEkoNpgNIGgnwGBgYUgdcDA4LdwAA4aIEIBgYGBgYGgdOOLo4sguKF4A2BIYXhhvaEv4I/gdMDB8AAOGmGpYMTgixKj9bAADfpwAA36pDUkNKQ3ISNj9mBqoJNhEKBp8AANsyAyoRbB4T/ggaEzJDykPGB0ITZgfqGHIYchNmE2YTahNqCEIKdgp4BByIZBcAAPKIHLQUZAQeCaRkFwAA8pActBRYkAsAAmzguAgIZAcAAay4CQwEoBSAsBRAoBSEsBQ4oBSUsBQwoFxUoGBIuGAk5FxgIJAOIlCYCAwUvAgVSAiXAAJs4AgYKGgHAAGskAgpDAQ=='))
+        $data = Replace-Block $data 4256929 0 ([Convert]::FromBase64String('kK8='))
+        $data = Replace-Block $data 3020983 0 ([Convert]::FromBase64String('ERISGhwRFRYUHB4NERIRGRsOERsjJQcLBwc='))
+        $data = Replace-Block $data 2928677 0 ([Convert]::FromBase64String('cGF0aENyaW1lMVN0YXJ0ZWQAcGF0aENyaW1lMUFjY2VwdGVkAFRoZSBCYXJvbidzIFRhbGUgSQBUaGUgQmFyb24ncyBUYWxlIEkgIFtEb25lXQBUaGUgQmFyb24ncyBUYWxlIEkgIFtBY3RpdmVdAHBhdGhLbm93bGVkZ2UxRW5kAHBhdGhLbm93bGVkZ2UxU3RhcnRlZABwYXRoS25vd2xlZGdlMUFjY2VwdGVkAFRoZSBTY2hvbGFycycgVGFsZSBJAFRoZSBTY2hvbGFycycgVGFsZSBJICBbRG9uZV0AVGhlIFNjaG9sYXJzJyBUYWxlIEkgIFtBY3RpdmVdAHBhdGhUcmFkZTFFbmQAcGF0aFRyYWRlMVN0YXJ0ZWQAcGF0aFRyYWRlMUFjY2VwdGVkAFRoZSBCcm9rZXIncyBUYWxlAFRoZSBCcm9rZXIncyBUYWxlICBbRG9uZV0AVGhlIEJyb2tlcidzIFRhbGUgIFtBY3RpdmVdAHBhdGhNaWdodDFEb25lAHBhdGhNaWdodDFTdGFydGVkAFRoZSBUYWxlIG9mIHRoZSBCcm90aGVyaG9vZABUaGUgVGFsZSBvZiB0aGUgQnJvdGhlcmhvb2QgIFtEb25lXQBUaGUgVGFsZSBvZiB0aGUgQnJvdGhlcmhvb2QgIFtBY3RpdmVdAHBtQ3JpbWUAcG1Lbm93bGVkZ2UAcG1UcmFkZQBwbU1pZ2h0AA=='))
+        $data = Replace-Block $data 10772 4 ([Convert]::FromBase64String('M4gsAA=='))
+        $data = Replace-Block $data 38 4 ([Convert]::FromBase64String('wACbOQ=='))
+        $data = Replace-Block $data 29 4 ([Convert]::FromBase64String('wAFmWg=='))
+        [Array]::Copy([BitConverter]::GetBytes([int]$data.Length), 0, $data, 4, 4)
+    }
+    $expectedHash = switch ($mode) { '1' {$questCheckboxHash} '2' {$questExistingHash} '3' {$originalHash} '4' {$checkboxHash} '5' {$existingHash} }
     if ((Hash-Bytes $data) -ne $expectedHash) { throw 'Output verification failed.' }
     $install = $mode -in @('1','2')
     $pak = Join-Path $PSScriptRoot 'res.pak'
@@ -297,9 +324,9 @@ try {
     if ($hlChanged) { Remove-Item -LiteralPath $rollback -ErrorAction SilentlyContinue }
     if ($pakChanged -and $hasBackup) { Remove-Item -LiteralPath $pakRoll -ErrorAction SilentlyContinue }
     if ($install) {
-        Write-Host 'Test 4 installed. Ctrl+I includes ten extra armour layers. Ctrl+F11 selects quests on the world map. Save and reload after choosing.' -ForegroundColor Green
+        Write-Host 'Test 5 installed. Ctrl+I includes ten extra armour layers. Ctrl+J selects quests on the world map. Selections are applied immediately.' -ForegroundColor Green
     } else {
-        Write-Host 'Test 4 resources removed. Selected bytecode verified. Save progress and DLL are unchanged.' -ForegroundColor Green
+        Write-Host 'Test 5 resources removed. Selected bytecode verified. Save progress and DLL are unchanged.' -ForegroundColor Green
     }
     Write-Host 'Original backups retained.'
 } catch {

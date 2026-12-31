@@ -541,8 +541,6 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
     log_line(if large_preview_hotkey_ok { "registered F6 portrait character viewer" } else { "could not register F6 portrait character viewer" });
     // DevMenu uses the native Num/ key to open its console.
     // Leave the key unregistered until Photo Mode is requested.
-    let quests_ok=RegisterHotKey(null_mut(),QUEST_KEY,MOD_NOREPEAT_FLAGS|2,0x7A)!=0;
-    if !quests_ok {log_line("Could not register Ctrl+F11");}
     let mut tomb_ambient_ok = false;
     log_line("Num/: reserved for native DevMenu console outside Photo Mode");
     match resolve_hashlink() {
@@ -555,19 +553,6 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
 
     let mut msg: MSG = zeroed();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-        if msg.message == WM_HOTKEY && msg.wParam == QUEST_KEY as usize {
-            let mut pid=0;
-            if GetWindowThreadProcessId(GetForegroundWindow(),&mut pid)!=0 && pid==GetCurrentProcessId() {
-                match resolve_hashlink().and_then(ensure_game_update_detour) {
-                    Ok(_) => {
-                        DETOUR_INSTALLED.store(true, Ordering::Release);
-                        QUEST_MENU.store(true, Ordering::Release);
-                    }
-                    Err(e) => log_line(&format!("Quest menu unavailable: {e}")),
-                }
-            }
-            continue;
-        }
         if msg.message == WM_HOTKEY && msg.wParam == TOMB_AMBIENT_HOTKEY_ID as usize {
             let window = GetForegroundWindow();
             let mut pid = 0u32;
@@ -711,7 +696,6 @@ unsafe extern "system" fn worker_thread(_: *mut c_void) -> u32 {
     }
 
     if tomb_ambient_ok { UnregisterHotKey(null_mut(), TOMB_AMBIENT_HOTKEY_ID); }
-    if quests_ok { UnregisterHotKey(null_mut(), QUEST_KEY); }
     if large_preview_hotkey_ok { UnregisterHotKey(null_mut(), LARGE_PREVIEW_HOTKEY_ID); }
     if preview_hotkey_ok { UnregisterHotKey(null_mut(), PREVIEW_HOTKEY_ID); }
     if fog_hotkey_ok { UnregisterHotKey(null_mut(), FOG_HOTKEY_ID); }
@@ -1129,88 +1113,6 @@ unsafe extern "system" fn tomb_ambient_render_detour(game: *mut VDynamic, engine
     TOMB_AMBIENT_RUNNING.with(|running| running.set(false));
 }
 
-const QUEST_KEY: i32 = 0x5759;
-static QUEST_MENU: AtomicBool = AtomicBool::new(false);
-const PATHS: [(&str,&str,&str);4] = [
-    ("Crime","Ended","The Baron's Tale I - Septelle (Gosenberg-Pass)"),
-    ("Knowledge","End","The Scholars' Tale I - Edoran-Pass"),
-    ("Trade","End","The Broker's Tale - Stromkapp"),
-    ("Might","Done","The Tale of the Brotherhood - Marheim"),
-];
-
-fn quest_world(api:&HashLinkApi, game:*mut VDynamic) -> Option<(*mut VDynamic,*mut HlType)> {
-    if game.is_null() { return None; }
-    let ty=unsafe { (*game).t };
-    let boolean=lookup_field_type(ty,hash(api,"isMulti"),"isMulti")?;
-    if boolean.is_null() || unsafe { (*boolean).kind }!=7 { return None; }
-    for field in ["isMulti","isCoopGame","fading"] {
-        if unsafe { (api.dyn_geti)(game,hash(api,field),boolean) }!=0 {return None;}
-    }
-    let map=tomb_obj(api,game,"world")?;
-    if tomb_obj(api,game,"mode")?!=map { return None; }
-    let state=tomb_obj(api,game,"state")?;
-    if !type_inherits_named(unsafe { (*state).t },"st.GameState") {return None;}
-    let dyn_ty=lookup_field_type(unsafe {(*state).t},hash(api,"scriptGlobals"),"scriptGlobals")?;
-    if dyn_ty.is_null() || unsafe {(*dyn_ty).kind}!=9 {return None;}
-    let globals=tomb_obj(api,state,"scriptGlobals")?;
-    // The global script namespace and its "world" field are HashLink HDynObj.
-    let dynamic=|v:*mut VDynamic| unsafe { !v.is_null() && !(*v).t.is_null() && (*(*v).t).kind==16 };
-    if !dynamic(globals) {return None;}
-    let world=unsafe {(api.dyn_getp)(globals,hash(api,"world"),dyn_ty)} as *mut VDynamic;
-    if !dynamic(world) || unsafe {(api.dyn_geti)(world,hash(api,"pmMenu4"),boolean)}==0 {return None;}
-    Some((world,boolean))
-}
-
-fn quest_status(api:&HashLinkApi,w:*mut VDynamic,b:*mut HlType,index:usize)->&'static str {
-    let (path,end,_)=PATHS[index];
-    let flag=|name:String| unsafe {(api.dyn_geti)(w,hash(api,&name),b)!=0};
-    if flag(format!("path{path}1{end}")) { "abgeschlossen" }
-    else if flag(format!("path{path}1Started")) || flag(format!("path{path}1Accepted")) { "aktiv" }
-    else if flag(format!("pm{path}")) { "vorgemerkt" }
-    else { "" }
-}
-
-// Run on the update thread so no script object crosses a thread boundary.
-fn show_quest_menu(api:&HashLinkApi,game:*mut VDynamic) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    let wide=|s:&str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
-    unsafe {
-        let hwnd=GetForegroundWindow();
-        let mut pid=0;
-        if hwnd.is_null() || GetWindowThreadProcessId(hwnd,&mut pid)==0 || pid!=GetCurrentProcessId(){return;}
-        let Some((world,boolean))=quest_world(api,game) else {
-            log_line("Quest menu unavailable: check world mode, single player and Test 4 resources");
-            MessageBoxW(hwnd,wide("Auf der Weltkarte im Einzelspieler öffnen. Test 4 muss per Installer eingerichtet sein.").as_ptr(),wide("Pfadquests").as_ptr(),MB_OK);
-            return;
-        };
-        let menu=CreatePopupMenu();
-        if menu.is_null(){return;}
-        AppendMenuW(menu,MF_GRAYED,0,wide("Pfadquests auswählen – danach speichern und neu laden").as_ptr());
-        AppendMenuW(menu,MF_SEPARATOR,0,null());
-        for (i,&(_,_,title)) in PATHS.iter().enumerate(){
-            let status=quest_status(api,world,boolean,i);
-            let mut label=format!("&{}   {}",i+1,title);
-            if !status.is_empty(){label.push_str(&format!("   [{status}]"));}
-            AppendMenuW(menu,if status.is_empty(){MF_STRING}else{MF_GRAYED},i+1,wide(&label).as_ptr());
-        }
-        AppendMenuW(menu,MF_SEPARATOR,0,null());
-        AppendMenuW(menu,MF_STRING,5,wide("Schließen").as_ptr());
-        let mut pt=zeroed();
-        GetCursorPos(&mut pt);
-        let id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,0,hwnd,null()) as usize;
-        DestroyMenu(menu);
-        if !(1..=4).contains(&id){return;}
-        let Some((w,b))=quest_world(api,game) else {return;};
-        if w!=world || !quest_status(api,w,b,id-1).is_empty(){return;}
-        let name=format!("pm{}",PATHS[id-1].0);
-        (api.dyn_seti)(w,hash(api,&name),b,1);
-        let ok=(api.dyn_geti)(w,hash(api,&name),b)!=0;
-        log_line(&format!("Quest menu {name} queued={ok}"));
-        let result=if ok {"Vorgemerkt. Weitere Reihen mit Strg+F11 auswählen, dann speichern und den Spielstand neu laden."}else{"Auswahl konnte nicht gespeichert werden."};
-        MessageBoxW(hwnd,wide(result).as_ptr(),wide(PATHS[id-1].2).as_ptr(),MB_OK);
-    }
-}
-
 unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
     if !DETOUR_SEEN.swap(true, Ordering::Relaxed) {
         log_line("Game.update detour entered");
@@ -1226,7 +1128,6 @@ unsafe extern "system" fn game_update_detour(game: *mut VDynamic, dt: f64) {
         return;
     }
 
-    if QUEST_MENU.swap(false,Ordering::AcqRel) { if let Ok(api)=resolve_hashlink(){show_quest_menu(api,game);} }
     // Sample Num5 once before any held-key checks can consume its low bit.
     let _reset_input = CameraResetInputScope::begin();
     restore_place_camera_height(game);
