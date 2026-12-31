@@ -1,7 +1,7 @@
 name: Photomode + DevMenu combined test
 on:
   push:
-    branches: [test9-classic-console]
+    branches: [test9-classic-english]
   workflow_dispatch:
 permissions:
   contents: read
@@ -79,37 +79,44 @@ jobs:
         shell: pwsh
         run: |
           $before=(Get-FileHash preview-fixture/res.pak).Hash
-          @('P','','J') | ./preview-fixture/Wartales-Classic.exe
+          @('P') | ./preview-fixture/Wartales-Classic.exe
           if ($LASTEXITCODE -or (Get-FileHash preview-fixture/res.pak).Hash -ne $before) { throw 'Preview failed' }
-          @('2','','J','NEIN') | ./preview-fixture/Wartales-Classic.exe
+          @('2','N') | ./preview-fixture/Wartales-Classic.exe
           if ($LASTEXITCODE -or (Get-FileHash preview-fixture/res.pak).Hash -ne $before) { throw 'Cancel failed' }
-          foreach ($choice in 'J','N') {
-            @('2','',$choice,'JA') | ./preview-fixture/Wartales-Classic.exe
+          foreach ($choice in '2','7') {
+            @($choice,'Y') | ./preview-fixture/Wartales-Classic.exe
             if ($LASTEXITCODE) { throw 'Console menu failed' }
             $actual=(Get-FileHash preview-fixture/res.pak).Hash
             $layers=(Get-FileHash layers-only.pak).Hash
-            if ($choice -eq 'J' -and ($actual -eq $before -or $actual -eq $layers)) { throw 'Test 9 failed' }
-            if ($choice -eq 'N' -and $actual -ne $layers) { throw 'Test 8 failed' }
+            if ($choice -eq '2' -and ($actual -eq $before -or $actual -eq $layers)) { throw 'Test 9 failed' }
+            if ($choice -eq '7' -and $actual -ne $layers) { throw 'Test 8 failed' }
           }
       - name: Package classic launcher
         shell: pwsh
         run: |
           $readme = @'
           WARTALES  |  PHOTOMODE + DEVMENU  |  TEST 9 CLASSIC
-          Windows x64, .NET Framework 4.8, Einzelspieler. Vorher Spielstand sichern.
-          Die ZIP vollstaendig in einen eigenen Ordner entpacken. Keine Dateien
-          einzeln in den Spielordner kopieren. Schutzfunktionen aktiviert lassen.
-          Wartales schliessen und Wartales-Classic.exe doppelklicken.
-          Fuer bestehende Kampagnen Option 2 waehlen, Spielordner bestaetigen.
-          J = Test 9 mit Pfadquests ab Stufe 3, N = Test 8 ohne Pfadquests.
-          Nur JA bestaetigt die Installation. P prueft auf temporaeren Kopien.
-          dinput8.dll neben der EXE lassen. Kein PowerShell-Skript erforderlich.
-          Bereits vorhandene DLLs aus Test 9 und Classic werden erkannt.
-          Alte CMD- und PS1-Dateien im Spielordner nicht mehr starten.
+          Windows x64, .NET Framework 4.8. Unsigned single-player test build.
+          Back up your save, close Wartales and extract everything together.
+          Start Wartales-Classic.exe. Keep dinput8.dll next to it.
+          The launcher checks its own folder and common Steam locations.
+          If no unique installation is found, enter the game folder manually.
+
+          Existing saves: 2 for Test 9, 7 for Test 8.
+          New games with developer checkbox: 1 for Test 9, 6 for Test 8.
+          P previews option 2 including checksums. Y confirms changes.
+          Test 9 starts each legacy quest from path level 3 on world init.
+          The Brotherhood threshold is experimental. Test 8 removes these
+          starts. Saved quest progress is retained. Use a pre-test save to undo it.
+          Both builds include ten extra armour layers in Ctrl+I.
+          F10 toggles Photomode. Num / controls tomb light in Photomode.
+
+          Option 3 restores original game data and keeps Photomode.
+          Options 4 and 5 restore DevMenu data. Keep existing backup files.
+          Do not replace newer game files with older backups.
+          Keep security protections enabled. Stop if a warning appears.
           '@
-          $docs=Get-Content -Raw -Encoding UTF8 combined/README.txt
-          $docs=$docs.Substring($docs.IndexOf('Die EXE')).Replace('Die EXE','Das Setup').Replace('Häkchen entfernen','N wählen').Replace('aktiviertem Häkchen','Auswahl J')
-          $docs=$docs.Replace('Diesen Test-9-Installer erneut öffnen und dieselbe Option 1 oder 2','Den Starter erneut öffnen und dieselbe Option 1 oder 2').Replace('und mit Weiter bestätigen','und mit JA bestätigen')
+          $docs=''
           $license=Get-Content -Raw LICENSE
           ($readme+"`r`n`r`n"+$docs+"`r`n"+$license) | Set-Content -Encoding utf8BOM package/README.txt
           if (!(Get-Content -Raw package/README.txt).Contains($license)) { throw 'Missing license notice' }
@@ -126,6 +133,6 @@ jobs:
           Pop-Location
       - uses: actions/upload-artifact@v4
         with:
-          name: Wartales-Photomode-DevMenu-Combined-Test-9-Classic-Console
+          name: Wartales-Photomode-DevMenu-Combined-Test-9-Classic-English
           path: package/
           if-no-files-found: error
