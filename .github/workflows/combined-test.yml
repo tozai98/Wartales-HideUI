@@ -62,11 +62,11 @@ jobs:
           python combined/setup/generate.py generated package/Photomode/dinput8.dll
           if ($LASTEXITCODE) { throw 'Patch definition error' }
           $compiler = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          & $compiler /nologo /codepage:65001 /target:winexe /platform:x64 /out:package/Wartales-Setup.exe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll combined/setup/Window.cs combined/setup/Setup.cs generated/GameData.cs generated/Archive.cs
+          & $compiler /nologo /codepage:65001 /target:winexe /platform:x64 /out:package\Wartales-Setup.exe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll combined\setup\Window.cs combined\setup\Setup.cs generated\GameData.cs generated\Archive.cs
           if ($LASTEXITCODE) { throw 'Installer compile failed' }
           python combined/setup/fixture.py
           if ($LASTEXITCODE) { throw 'Fixture error' }
-          & $compiler /nologo /codepage:65001 /target:exe /platform:x64 /out:Tests.exe combined/setup/Tests.cs combined/setup/Setup.cs generated/Fixture.cs generated/Archive.cs
+          & $compiler /nologo /codepage:65001 /target:exe /platform:x64 /out:Tests.exe combined\setup\Tests.cs combined\setup\Setup.cs generated\Fixture.cs generated\Archive.cs
           if ($LASTEXITCODE) { throw 'Tests compile failed' }
           ./Tests.exe
           if ($LASTEXITCODE) { throw 'Setup test failed' }
