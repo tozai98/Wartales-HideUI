@@ -54,23 +54,38 @@ jobs:
           if ($log -notmatch 'Preview complete') { throw 'Preview did not complete' }
           if (Compare-Object $before (Measure-Fixture)) { throw 'Preview changed fixture' }
       - run: cargo +stable build --release --locked -p wartales-hideui-proxy-dinput8
+      - name: Compile desktop installer and test with synthetic game files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path package/Photomode -Force | Out-Null
+          Copy-Item target/release/dinput8.dll package/Photomode/
+          python combined/setup/generate.py generated package/Photomode/dinput8.dll
+          if ($LASTEXITCODE) { throw 'Patch definition error' }
+          $compiler = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $compiler /nologo /codepage:65001 /target:winexe /platform:x64 /out:package/Wartales-Setup.exe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll combined/setup/Window.cs combined/setup/Setup.cs generated/GameData.cs generated/Archive.cs
+          if ($LASTEXITCODE) { throw 'Installer compile failed' }
+          python combined/setup/fixture.py
+          if ($LASTEXITCODE) { throw 'Fixture error' }
+          & $compiler /nologo /codepage:65001 /target:exe /platform:x64 /out:Tests.exe combined/setup/Tests.cs combined/setup/Setup.cs generated/Fixture.cs generated/Archive.cs
+          if ($LASTEXITCODE) { throw 'Tests compile failed' }
+          ./Tests.exe
+          if ($LASTEXITCODE) { throw 'Setup test failed' }
       - name: Package separate combined test
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path package -Force | Out-Null
-          Copy-Item target/release/dinput8.dll package/
-          Copy-Item combined/Wartales-Combined-Test.ps1,combined/Wartales-Combined-Test.cmd,combined/README.txt,LICENSE package/
-          Get-ChildItem package | Select-Object Name, Length
-          $files = Get-ChildItem package -File | Sort-Object Name
+          Copy-Item combined/README.txt,LICENSE package/
+          Push-Location package
+          $files = Get-ChildItem -Recurse -File | Sort-Object FullName
+          if ($files.Count -ne 4) { throw 'Unexpected content' }
           $lines = foreach ($file in $files) {
             $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
-            "$hash  $($file.Name)"
+            "$hash  $([IO.Path]::GetRelativePath($pwd.Path,$file.FullName))"
           }
-          $lines | Set-Content package/SHA256SUMS.txt -Encoding ascii
+          $lines | Set-Content SHA256SUMS.txt -Encoding ascii
           $lines | Write-Output
-          if (Select-String -Path package/*.cmd -Pattern 'ExecutionPolicy') { throw 'Policy override in launcher' }
+          Pop-Location
       - uses: actions/upload-artifact@v4
         with:
-          name: Wartales-Photomode-DevMenu-Combined-Test-6
+          name: Wartales-Photomode-DevMenu-Combined-Test-7
           path: package/
           if-no-files-found: error

@@ -1,29 +1,39 @@
-WARTALES - PHOTOMODE + DEVMENU - COMBINED TEST 6
-Single-player test. Use a copy of your save. World changes can persist.
+WARTALES   /   PHOTOMODE + DEVMENU   /   COMBINED TEST 7
+Windows x64, .NET Framework 4.8. Einzelspieler. Unsignierter Testbuild.
+Schutzfunktionen aktiviert lassen. Bei einer Warnung abbrechen.
+SHA256SUMS.txt mit dem GitHub-Actions-Protokoll vergleichen.
+Prüfsummen bestätigen die Integrität, nicht die Sicherheit.
 
-BEFORE INSTALLATION
-Keep browser and antivirus protections enabled. Stop if a warning occurs.
-This is an unsigned test build. SHA256SUMS.txt checks integrity only.
-Compare with the SHA256 values in the GitHub Actions packaging log.
-Setup respects local PowerShell policy. It does not install the DLL.
-The DLL enables Photomode by loading with Wartales and hooking game
-functions. The installer changes hlboot.dat and res.pak for DevMenu,
-four Path quests and ten armour layers. Game outputs match Test 5.
-For a preview before copying the DLL, copy only the CMD and PS1 files
-to the game directory. Choose P for a check of option 2. Temporary
-copies are removed after the check. No game files or backups are changed.
-For options 1-5 review the current and target hashes before typing YES.
-Any other answer cancels. No confirmation is needed if already current.
+INSTALLATION
+1. Wartales schließen, Spielstand sichern und die ZIP vollständig in
+   einen eigenen Ordner entpacken. Photomode als Unterordner behalten.
+2. Wartales-Setup.exe doppelklicken. Kein PowerShell-Skript erforderlich.
+   Spielordner mit hlboot.dat und res.pak auswählen. Etwa 1 GB freihalten.
+3. Bestehende Kampagne: Option 2. Neue Kampagne mit Checkbox: Option 1.
+   Erst "Nur prüfen", dann "Weiter" und die geplanten Änderungen lesen.
+   Erst nach Bestätigung werden die Dateien im Spielordner ersetzt.
+4. Vorhandene Originalbackups unbedingt behalten. Keine alte CMD starten.
 
-INSTALL OR UPGRADE FROM TEST 1/2/3/4/5
-1. Close Wartales and back up your saves and any installed dinput8.dll.
-2. Extract into the game directory containing hlboot.dat and res.pak.
-   Keep the existing original DevMenu backup. Allow about 1 GB free.
-3. Run Wartales-Combined-Test.cmd and choose 1 (new-game developer
-   checkbox) or 2 (always enabled, including existing single-player saves).
-   Installing only the DLL will not apply the quest or inventory changes.
-4. Launch the game and load a test save.
-   Keep res.pak.septelle-test3.bak if upgrading from Test 3, 4 or 5.
+Die EXE prüft und bearbeitet lokale Kopien von hlboot.dat und res.pak.
+Sie bearbeitet keine Spielstände. Die DLL wird von Wartales für den
+Fotomodus geladen und greift in die Darstellung des Spiels ein.
+Kompatible DLLs der Tests 3, 5 und 6 bleiben erhalten. Die Test-4-DLL
+wird vor dem Austausch als dinput8.dll.before-test7.bak gesichert.
+Unbekannte DLLs werden nicht überschrieben.
+
+OPTION 3 / WIEDERHERSTELLUNG
+Stellt die ursprüngliche hlboot.dat und das gesicherte res.pak wieder her.
+Photomode bleibt installiert. Optionen 4/5 stellen DevMenu v0.18 wieder her.
+Für eine vollständige Entfernung danach bei beendetem Spiel die von
+dieser Mod installierte dinput8.dll separat aus dem Spielordner nehmen.
+Spielstände bleiben erhalten, einschließlich begonnener Quests.
+Backups: res.pak.septelle-test3.bak und hlboot.dat.devmenu.390d66628b94.bak.
+Keine alten Sicherungen über eine neuere Spielversion kopieren.
+
+STRG+J
+Auf der Weltkarte im Einzelspieler eine Pfadquest auswählen. Der Start
+wird direkt angefordert. Erneut öffnen für eine weitere Quest.
+Strg+C bleibt für Confessions im Lager reserviert.
 
 CTRL+J - PATH QUESTS
 On the single-player world map, press Ctrl+J. Choose a quest to start
@@ -55,13 +65,4 @@ Ctrl+I now also lists ten formerly hidden armour layers. Ordinary filters
 still apply. No extra Cut Content menu, forge bundles or hidden tools.
 F10 Photomode. Num / cycles tomb light in Photomode, otherwise console.
 Num 5 reset. Camera, F6/F7 previews and F8 map reveal retain Test 2 controls.
-
-RESTORE
-Run this Test 6 installer again before removing it. Option 3 restores
-original bytecode, 4/5 restore standalone DevMenu checkbox/always-on.
-All three restore the pre-test archive if its backup is present.
-Backups: res.pak.septelle-test3.bak and hlboot.dat.devmenu.390d66628b94.bak.
-Never replace an updated game archive with an older backup. The installer
-checks the backup and refuses conflicting changes. Restore your previous
-DLL separately. Use your pre-test save to undo campaign progress.
 
