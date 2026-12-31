@@ -1,4 +1,4 @@
-WARTALES   /   PHOTOMODE + DEVMENU   /   COMBINED TEST 8
+WARTALES   /   PHOTOMODE + DEVMENU   /   COMBINED TEST 9
 Windows x64, .NET Framework 4.8. Einzelspieler. Unsignierter Testbuild.
 Schutzfunktionen aktiviert lassen. Bei einer Warnung abbrechen.
 SHA256SUMS.txt mit dem GitHub-Actions-Protokoll vergleichen.
@@ -17,7 +17,7 @@ INSTALLATION
 Die EXE prüft und bearbeitet lokale Kopien von hlboot.dat und res.pak.
 Sie bearbeitet keine Spielstände. Die DLL wird von Wartales für den
 Fotomodus geladen und greift in die Darstellung des Spiels ein.
-Kompatible DLLs der Tests 3, 5, 6 und 7 bleiben erhalten. Die Test-4-DLL
+Kompatible DLLs der Tests 3, 5, 6, 7 und 8 bleiben erhalten. Die Test-4-DLL
 wird vor dem Austausch als dinput8.dll.before-test7.bak gesichert.
 Unbekannte DLLs werden nicht überschrieben.
 
@@ -30,16 +30,25 @@ Spielstände bleiben erhalten, einschließlich begonnener Quests.
 Backups: res.pak.septelle-test3.bak und hlboot.dat.devmenu.390d66628b94.bak.
 Keine alten Sicherungen über eine neuere Spielversion kopieren.
 
-TEST 3 OHNE QUESTÄNDERUNGEN
-Option 1/2 kombiniert Photomode #68 mit DevMenu v0.18.
-Nur zehn zusätzliche Armour Layers im Gegenstandsmenü (Strg+I).
-Keine Freischaltung von Septelle oder anderen alten Pfadquests.
-Kein eigenes Questmenü. Strg+J und Strg+F11 sind dafür nicht mehr belegt.
-F10 Fotomodus, F8 Karte, Num 5 Kamera zurücksetzen, Num / Grablicht
-im Fotomodus und Konsole außerhalb. Strg+C bleibt im Lager erhalten.
+TEST 9 / PFADSTUFE 3
+Mit Option 1 oder 2 und aktiviertem Häkchen werden beim Initialisieren
+der Welt die vier alten Pfade unabhängig voneinander geprüft. Ab Stufe 3
+erscheint der Auftrag für den jeweiligen Treffpunkt. Falls nötig die
+Weltkarte neu laden. Keine zusätzliche Taste, kein Questmenü, keine
+separate Briefbenachrichtigung. Bereits begonnene und abgeschlossene
+Reihen werden nicht neu gestartet.
 
-Bei Test 3 bis 7 die Originalbackups im Spielordner behalten.
-Das Setup setzt die Weltdateien im Archiv auf den Stand des Backups.
-Bereits aktive oder abgeschlossene Quests und Belohnungen im Spielstand
-werden nicht entfernt. Für eine Kampagne ohne diesen Fortschritt einen
-Spielstand von vor der Aktivierung laden.
+Crime and Chaos           Gosenberg-Grenze in Tiltren (Septelle)
+Mysteries and Wisdom      Edoran-Grenze (Professor Hermann)
+Trade and Craftsmanship   Taverne in Stromkapp
+Power and Glory           Taverne in Marheim (Brotherhood)
+
+Die Brotherhood-Schwelle ist eine Testannahme. Aktuelle Pfadquests
+ab Level 8 bleiben unverändert. Strg+I enthält zehn Armour Layers.
+
+ZURÜCK ZU TEST 8
+Diesen Test-9-Installer erneut öffnen und dieselbe Option 1 oder 2
+wählen. Häkchen entfernen und mit Weiter bestätigen. Der Installer
+stellt die Ressourcen von Test 8 wieder her. Bereits gespeicherte
+Questfortschritte bleiben im Spielstand. Für vollständige Rückkehr
+die vor dem Test angelegte Spielstandkopie laden.

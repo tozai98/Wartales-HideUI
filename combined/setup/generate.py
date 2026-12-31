@@ -7,7 +7,7 @@ dst.mkdir(exist_ok=True)
 dll=pathlib.Path(sys.argv[2])
 pak=src.split("Add-Type -TypeDefinition @'")[1].split("'@")[0]
 # The old routines only validate temporary copies for migrations.
-# The install path edits one entry, never the world or its script.
+# Version 8 edits only data.cdb. The optional test also edits the old path manager.
 assert pak.count('static void Apply(string file,bool menu)')==1
 pak=pak.replace('static void Apply(string file,bool menu)', 'public static void LayersOnly(string file){Apply(file,false,true);}\n    static void Apply(string file,bool menu,bool layersOnly=false)')
 anchor='string w=get(World), d=get("data.cdb");'
@@ -17,6 +17,31 @@ pak=pak.replace(anchor,'''if(layersOnly) {
                 return;
             }
             '''+anchor)
+pak=pak.replace('static string MenuWorld(string w)', 'static string MenuWorld(string w,bool level=false)')
+pak=pak.replace('            b.Append("if("+req+','''            if(level) {
+                string check=path=="Knowledge"?"Mystery":path;
+                b.Append("if(hasPath"+check+"(3)&&!"+local+"&&!"+key+"Started&&!"+key+"Accepted&&!"+key+endings[j]+"){"+
+                    key+"Started=true;startMissionPlace(Dialog."+path+"Path1MissionDesc1,Place."+places[j]+");"+local+"=true;}\\n");
+                continue;
+            }
+            b.Append("if("+req+''')
+assert "if(level)" in pak
+pak=pak.replace("bool layersOnly=false)", "bool layersOnly=false,bool level=false)")
+pak=pak.replace("public static void LayersOnly", "public static void LevelThree(string file){Apply(file,false,true,true);}\n    public static void LayersOnly")
+pak=pak.replace("if(layersOnly) {",'''if(layersOnly) {
+                if(level){
+                    string manager=get(World);
+                    string fields=get("content/script/World.hx");
+                    Require(manager,"WorldwidePathManager","CrimePath1MissionDesc1","hasPathMystery(3)","hasPathTrade(3)");
+                    foreach(string path in new[]{"Crime","Knowledge","Trade","Might"})
+                        Require(fields,"path"+path+"1Started","path"+path+"1Accepted");
+                    Require(fields,"pathCrime1Ended","pathTrade1End","pathKnowledge1End","pathMight1Done");
+                    Require(get(Tiltren+"EdoranBorderPost.prefab"),"pathKnowledge1Started");
+                    Require(get("content/regions/Alazar_Aneding/Towns/T1/T1Tavern.l3d"),"pathTrade1Started");
+                    Require(get("content/regions/Gosenberg_1/Towns/T3/T3Tavern.prefab"),"pathMight1Started");
+                    Require(get(Tiltren+"GosenbergBorderPost.l3d"),"S1GosenbergBorderPostBandit1");
+                    Replace(r,files[World],MenuWorld(manager,true),World);
+                }''')
 (dst/'Archive.cs').write_text(pak)
 lines=['using System;','static class GameData {','public const string Dll = "'+hashlib.sha256(dll.read_bytes()).hexdigest().upper()+'";']
 hashes=re.findall(r"^\$(\w+Hash) = '([0-9A-F]{64})'",src,re.M)

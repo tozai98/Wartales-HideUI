@@ -28,6 +28,22 @@ class Tests {
             Setup.Check(Setup.Hash(pak+".septelle-test3.bak")==clean,"Original resource backup changed");
         }
         Console.WriteLine("Test 3 and Test 4-7 archive migration: only the ten layers changed");
+        Setup.Run(root,2,dll,null,true);
+        Setup.Check(Setup.Hash(pak)==layers,"Level preview changed files");
+        Setup.Run(root,2,dll,s=>true,true);
+        string text=System.Text.Encoding.ASCII.GetString(File.ReadAllBytes(pak));
+        string[] paths={"Crime","Knowledge","Trade","Might"}, ends={"Ended","End","End","Done"}, places={"BorderGosenberg","BorderEdoran","T1","T3"};
+        for(int i=0;i<4;i++){
+            string path=paths[i], key="world.path"+path+"1";
+            string local="vars."+Char.ToLowerInvariant(path[0])+path.Substring(1)+"Path1Started";
+            string check="if(hasPath"+(i==1?"Mystery":path)+"(3)&&!"+local+"&&!"+key+"Started&&!"+key+"Accepted&&!"+key+ends[i]+"){"+key+"Started=true;startMissionPlace(Dialog."+path+"Path1MissionDesc1,Place."+places[i]+");"+local+"=true;}";
+            Setup.Check(text.Contains(check)&&text.IndexOf(check)==text.LastIndexOf(check),path+" trigger missing or duplicated");
+        }
+        Setup.Check(!text.Contains("pmMenu4")&&!text.Contains("world.pm")&&Setup.Hash(hl)==GameData.existingHash,"Menu unexpectedly present");
+        Setup.Run(root,2,dll,s=>{throw new Exception("Repeated Test 9 install");},true);
+        Setup.Run(root,2,dll,s=>true,false);
+        Setup.Check(Setup.Hash(pak)==layers && Setup.Hash(pak+".septelle-test3.bak")==clean,"Test 8 rollback failed");
+        Console.WriteLine("Four level-3 gates and exact Test 8 rollback passed.");
         Setup.Run(root,3,dll,s=>true);
         Setup.Check(Setup.Hash(hl)==GameData.originalHash && Setup.Hash(pak)==clean && Setup.Hash(dest)==GameData.Dll,"Restore failed");
         File.WriteAllText(dest,"unrelated file");

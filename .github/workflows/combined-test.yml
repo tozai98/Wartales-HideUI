@@ -1,7 +1,7 @@
 name: Photomode + DevMenu combined test
 on:
   push:
-    branches: [combined-devmenu-photomode-test]
+    branches: [test9-path-level-3]
   workflow_dispatch:
 permissions:
   contents: read
@@ -86,6 +86,6 @@ jobs:
           Pop-Location
       - uses: actions/upload-artifact@v4
         with:
-          name: Wartales-Photomode-DevMenu-Combined-Test-8-No-Quests
+          name: Wartales-Photomode-DevMenu-Combined-Test-9-Path-Level-3
           path: package/
           if-no-files-found: error
