@@ -47,3 +47,30 @@ files['content/regions/Alazar_Aneding/Towns/T1/T1Tavern.l3d']='pathTrade1Started
 files['content/regions/Gosenberg_1/Towns/T3/T3Tavern.prefab']='pathMight1Started'
 files['data.cdb']=files['data.cdb'].replace(':false',': true')
 pathlib.Path('menu.pak').write_bytes(pack())
+
+# Exercise the check-only path with inert synthetic inputs in an isolated folder.
+# Only this temporary test copy receives fixture-specific expected digests.
+import base64
+sandbox = pathlib.Path('preview-fixture')
+sandbox.mkdir()
+(sandbox/'res.pak').write_bytes(pack())
+buf = bytearray(21*1024*1024)
+changes = re.findall(r'Change-Byte \$data (0x\w+) (0x\w+) (0x\w+)', p)
+for addr,old,new in changes:
+    buf[int(addr,16)] = int(old,16)
+(sandbox/'hlboot.dat').write_bytes(buf)
+def fixture_digest(source, key):
+    return re.sub(r"\$"+key+r" = '[0-9A-F]{64}'", "$"+key+" = '"+hashlib.sha256(buf).hexdigest().upper()+"'", source)
+fixture = fixture_digest(p,'originalHash')
+for addr,old,new in changes:
+    buf[int(addr,16)] = int(new,16)
+for legacy,key in [(True,'existingHash'),(False,'questExistingHash')]:
+    for addr,n,data in re.findall(r"Replace-Block \$data (\w+) (\d+) .*?\('([^']+)'",p):
+        if addr.startswith('0x') != legacy:
+            continue
+        a=int(addr,0)
+        assert a+int(n)<=len(buf)
+        buf[a:a+int(n)] = base64.b64decode(data)
+    struct.pack_into('<I',buf,4,len(buf))
+    fixture=fixture_digest(fixture,key)
+(sandbox/'preview.ps1').write_text(fixture, encoding='utf-8')

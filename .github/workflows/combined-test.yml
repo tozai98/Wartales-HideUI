@@ -40,6 +40,19 @@ jobs:
           foreach ($path in 'Crime','Knowledge','Trade','Might') {
             if (!$text.Contains("if(world.pm$path)") -or !$text.Contains("world.pm$path=false") -or !$text.Contains("Dialog.${path}Path1MissionDesc1,Place.")) { throw "Missing $path" }
           }
+      - name: Confirm preview leaves game files and backups untouched
+        shell: powershell
+        run: |
+          function Measure-Fixture {
+            Get-ChildItem preview-fixture -File -Force | Sort-Object Name | ForEach-Object {
+              $_.Name + ':' + (Get-FileHash -LiteralPath $_.FullName).Hash
+            }
+          }
+          $before = Measure-Fixture
+          $log = & ./preview-fixture/preview.ps1 -CheckOnly 6>&1 | Out-String
+          Write-Host $log
+          if ($log -notmatch 'Preview complete') { throw 'Preview did not complete' }
+          if (Compare-Object $before (Measure-Fixture)) { throw 'Preview changed fixture' }
       - run: cargo +stable build --release --locked -p wartales-hideui-proxy-dinput8
       - name: Package separate combined test
         shell: pwsh
@@ -48,9 +61,16 @@ jobs:
           Copy-Item target/release/dinput8.dll package/
           Copy-Item combined/Wartales-Combined-Test.ps1,combined/Wartales-Combined-Test.cmd,combined/README.txt,LICENSE package/
           Get-ChildItem package | Select-Object Name, Length
-          Get-FileHash package/dinput8.dll -Algorithm SHA256
+          $files = Get-ChildItem package -File | Sort-Object Name
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+            "$hash  $($file.Name)"
+          }
+          $lines | Set-Content package/SHA256SUMS.txt -Encoding ascii
+          $lines | Write-Output
+          if (Select-String -Path package/*.cmd -Pattern 'ExecutionPolicy') { throw 'Policy override in launcher' }
       - uses: actions/upload-artifact@v4
         with:
-          name: Wartales-Photomode-DevMenu-Combined-Test-5
+          name: Wartales-Photomode-DevMenu-Combined-Test-6
           path: package/
           if-no-files-found: error
