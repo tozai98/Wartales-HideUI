@@ -16,7 +16,7 @@ sealed class Installer : Form {
         Application.Run(new Installer());
     }
     Installer(){
-        Text="Wartales   |   Photomode + DevMenu   •   Test 7";
+        Text="Wartales   |   Photomode + DevMenu   •   Test 8";
         Font=new Font("Segoe UI",10);StartPosition=FormStartPosition.CenterScreen;
         ClientSize=new Size(780,490);MinimumSize=new Size(650,460);
         var grid=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(18),ColumnCount=3,RowCount=6};
@@ -24,7 +24,7 @@ sealed class Installer : Form {
         for(int i=0;i<2;i++)grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,142));
         foreach(int n in new[]{46,38,44,40,0,49})grid.RowStyles.Add(new RowStyle(n==0?SizeType.Percent:SizeType.Absolute,n==0?100:n));
         Controls.Add(grid);
-        var title=new Label{Text="Wartales   /   Combined Test 7",Font=new Font("Segoe UI",16,FontStyle.Bold),Dock=DockStyle.Fill};
+        var title=new Label{Text="Wartales   /   Combined Test 8",Font=new Font("Segoe UI",16,FontStyle.Bold),Dock=DockStyle.Fill};
         grid.Controls.Add(title,0,0);grid.SetColumnSpan(title,3);
         folder.Dock=DockStyle.Fill;grid.Controls.Add(folder,0,1);grid.SetColumnSpan(folder,2);
         string root=AppDomain.CurrentDomain.BaseDirectory;
@@ -36,7 +36,7 @@ sealed class Installer : Form {
         action.DropDownStyle=ComboBoxStyle.DropDownList;action.Dock=DockStyle.Fill;
         action.Items.AddRange(new object[]{"1   Kombiniert – Entwickleroption bei Spielstart","2   Kombiniert – bestehender Einzelspieler-Spielstand","3   Originale Spieldaten wiederherstellen – Photomode behalten","4   DevMenu v0.18 – Entwickleroption bei Spielstart","5   DevMenu v0.18 – dauerhaft aktiv im Einzelspieler"});
         action.SelectedIndex=1;grid.Controls.Add(action,0,2);grid.SetColumnSpan(action,3);
-        var note=new Label{Text="Wartales schließen und Spielstand sichern. Strg+J öffnet die Pfadquests auf der Weltkarte.",Dock=DockStyle.Fill};
+        var note=new Label{Text="Wartales schließen und Spielstand sichern. Zehn Armour Layers, keine Pfadquests.",Dock=DockStyle.Fill};
         grid.Controls.Add(note,0,3);grid.SetColumnSpan(note,3);
         details.Multiline=true;details.ReadOnly=true;details.ScrollBars=ScrollBars.Both;details.WordWrap=false;
         details.Font=new Font("Consolas",9);details.BackColor=Color.White;details.Dock=DockStyle.Fill;

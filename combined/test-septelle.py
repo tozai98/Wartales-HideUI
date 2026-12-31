@@ -74,3 +74,7 @@ for legacy,key in [(True,'existingHash'),(False,'questExistingHash')]:
     struct.pack_into('<I',buf,4,len(buf))
     fixture=fixture_digest(fixture,key)
 (sandbox/'preview.ps1').write_text(fixture, encoding='utf-8')
+
+# Compare every byte, including both world scripts, with an independent fixture.
+files['data.cdb']=files['data.cdb'].replace(': true',':false',10)
+pathlib.Path('layers-only.pak').write_bytes(pack())

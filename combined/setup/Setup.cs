@@ -70,21 +70,29 @@ static class Setup {
                 Check(p.prior!="-" && baseline!="-","res.pak fehlt.");
                 File.Copy(clean,p.tmp);
                 Check(Hash(p.tmp)==baseline,"Archivkopie fehlgeschlagen.");
-                SeptellePak.Patch(p.tmp);
-                string legacy=Hash(p.tmp);
-                if(baseline=="0A3C3A995F21B8409C627013E9EAA420C27669A9EE01E7D2E318B61FEBD368FD")
-                    Check(legacy=="B68CAE949763C14C2EF45F51573E2E88C609367A622A1466686D6C5AF1921E02","Test-3-Archivprüfung fehlgeschlagen.");
-                File.Copy(clean,p.tmp,true);
-                Check(Hash(p.tmp)==baseline,"Archivkopie verändert.");
-                SeptellePak.Patch4(p.tmp);
-                string target=Hash(p.tmp);
-                Check(p.prior==baseline || p.prior==legacy || p.prior==target,"res.pak weicht vom Backup ab. Update oder andere Mod erkannt.");
+                SeptellePak.LayersOnly(p.tmp);
+                string layers=Hash(p.tmp);
+                // Only compare against old builds if the installed archive differs.
+                if(p.prior!=baseline && p.prior!=layers){
+                    File.Copy(clean,p.tmp,true);
+                    SeptellePak.Patch(p.tmp);
+                    if(Hash(p.tmp)!=p.prior){
+                        File.Copy(clean,p.tmp,true);
+                        SeptellePak.Patch4(p.tmp);
+                        Check(Hash(p.tmp)==p.prior,"Unbekanntes res.pak. Das Originalbackup bleibt erhalten.");
+                    }
+                    log.AppendLine("Alte Queständerungen werden entfernt.");
+                    File.Copy(clean,p.tmp,true);
+                    Check(Hash(p.tmp)==baseline,"Archivkopie verändert.");
+                    SeptellePak.LayersOnly(p.tmp);
+                }
+                string target=layers;
                 if(mode>2){File.Copy(clean,p.tmp,true);target=baseline;}
                 p.Stage(target,log);
             }
             if(mode<=2){
                 string current=Hash(dll);
-                string[] compatible={GameData.Dll,"4F3B6C9F1E7E7E1CE37D0AD7792D4DA323B7275D299004D5EFF9022A4DCFE65C","3E48D2C912DC3837AD078EB64AAB6AFE2F3FEBEBE7A571DB8A71255739DC46BB","70108C63E3C7B6BD0F18D1E80316BE54B588965F9C6CAC0A3EC5B214E1AD9479"};
+                string[] compatible={GameData.Dll,"57CFCFCBDCB7B9A7DA065A3E1908C6E825AEC438F1598D05A8CEE39DCD4A42AD","4F3B6C9F1E7E7E1CE37D0AD7792D4DA323B7275D299004D5EFF9022A4DCFE65C","3E48D2C912DC3837AD078EB64AAB6AFE2F3FEBEBE7A571DB8A71255739DC46BB","70108C63E3C7B6BD0F18D1E80316BE54B588965F9C6CAC0A3EC5B214E1AD9479"};
                 if(Array.IndexOf(compatible,current)>=0){log.AppendLine("dinput8.dll   kompatibel, bleibt erhalten");original[dll]=current;}
                 else{
                     Check(current=="-" || current=="C63C54C908D7403115492A88AE72056F9B3C80F13D7D52B3CE1F796EA6A96B16","Unbekannte dinput8.dll im Spielordner. Die Datei bleibt unangetastet.");

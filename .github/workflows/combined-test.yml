@@ -18,7 +18,7 @@ jobs:
           $errors = $null
           $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'combined/Wartales-Combined-Test.ps1').Path, [ref]$tokens, [ref]$errors)
           if ($errors.Count -gt 0) { $errors | Out-String | Write-Error; exit 1 }
-      - name: Test four Path handlers and armour layers on a synthetic PAK
+      - name: Validate legacy migration inputs on a synthetic PAK
         shell: powershell
         run: |
           python combined/test-septelle.py
@@ -86,6 +86,6 @@ jobs:
           Pop-Location
       - uses: actions/upload-artifact@v4
         with:
-          name: Wartales-Photomode-DevMenu-Combined-Test-7
+          name: Wartales-Photomode-DevMenu-Combined-Test-8-No-Quests
           path: package/
           if-no-files-found: error
